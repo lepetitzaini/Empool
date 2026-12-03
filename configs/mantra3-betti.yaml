@@ -1,0 +1,18 @@
+# MANTRA 3-manifolds (255k triangulations), Betti numbers (regression, rounded, as MANTRA).
+dataset: mantra-3
+task: betti
+features: none
+split_seed: 0
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: sum
+estimator: rloo
+copies: 4
+batch_size: 256
+eval_batch_size: 512
+lr: 0.001
+scheduler: cosine
+warmup_epochs: 2
+epochs: 30

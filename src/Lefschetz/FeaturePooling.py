@@ -7,7 +7,7 @@ from typing import Literal, Union
 import torch
 from torch import Tensor, nn
 
-from Reduction import Reduction
+from .Reduction import Reduction
 
 Gate = Literal["none", "magic", "value"]
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]

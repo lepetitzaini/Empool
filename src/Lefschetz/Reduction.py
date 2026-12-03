@@ -5,8 +5,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from MorseMatching import MorseMatching
-from MuLefschetzComplex import MuLefschetzComplex
+from .MorseMatching import MorseMatching
+from .MuLefschetzComplex import MuLefschetzComplex
 
 
 class Reduction:

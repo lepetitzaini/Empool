@@ -7,7 +7,7 @@ from typing import Literal, NamedTuple, Union
 import torch
 from torch import Tensor
 
-from MatchingSampler import MatchingSample
+from .MatchingSampler import MatchingSample
 
 Samples = Union[MatchingSample, Sequence[MatchingSample]]
 

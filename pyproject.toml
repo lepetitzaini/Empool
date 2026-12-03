@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "empool"
+version = "0.1.0"
+description = "Homology- and homotopy-preserving pooling via discrete Morse theory"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",          # install the wheel matching the machine's CUDA first
+    "numpy",
+    "networkx>=3.1",       # chordless_cycles(length_bound=...)
+    "pyyaml",
+    "scikit-learn",        # ROC-AUC and AP, as the OGB / LRGB evaluators
+]
+
+[project.optional-dependencies]
+data = ["torch_geometric>=2.4", "ogb>=1.3.6"]   # ZINC, LRGB (PyG) and ogbg-molhiv; MANTRA needs neither
+dev = ["pytest", "rdkit"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,21 @@
+# MANTRA surfaces, task name; stratified 60/20/20 split from split_seed (MANTRA: fixed split, 5 runs).
+# subdivide_test also reports the test set after one barycentric subdivision (MANTRA's robustness test).
+dataset: mantra-2
+task: name
+features: none
+split_seed: 0
+subdivide_test: true
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: sum
+estimator: rloo
+copies: 4
+batch_size: 128
+lr: 0.001
+scheduler: plateau
+patience: 10
+factor: 0.5
+min_lr: 1.0e-5
+epochs: 200

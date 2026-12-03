@@ -8,8 +8,8 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from MuLefschetzComplex import MuLefschetzComplex
-from PairingGraph import PairingGraph
+from .MuLefschetzComplex import MuLefschetzComplex
+from .PairingGraph import PairingGraph
 
 
 class MorseMatching:

@@ -7,7 +7,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
-from MuLefschetzComplex import MuLefschetzComplex
+from .MuLefschetzComplex import MuLefschetzComplex
 
 
 class PairingGraph:

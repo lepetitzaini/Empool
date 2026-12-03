@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from PairingGraph import PairingGraph
+from .PairingGraph import PairingGraph
 
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
 

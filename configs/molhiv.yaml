@@ -1,0 +1,15 @@
+# ogbg-molhiv, scaffold split, ring lifting (CWN: rings up to 6), ROC-AUC.
+# Optimisation as CWN (Adam 1e-4, no scheduler, 150 epochs, dropout 0.5, mean readout, batch 128).
+dataset: molhiv
+channels: 64
+encoder_layers: 2
+pools: 1
+block_layers: 1
+readout: mean
+dropout: 0.5
+estimator: rloo
+copies: 4
+batch_size: 128
+lr: 0.0001
+scheduler: none
+epochs: 150

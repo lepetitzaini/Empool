@@ -1,0 +1,18 @@
+# LRGB Peptides-func, ring lifting (CIN++: rings up to 8), AP. Optimisation as CIN++
+# (Adam 1e-3, ReduceLROnPlateau 0.5 / 15, dropout 0.15, sum readout, batch 128). Budget: 500k.
+dataset: peptides-func
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: sum
+dropout: 0.15
+estimator: rloo
+copies: 4
+batch_size: 128
+lr: 0.001
+scheduler: plateau
+patience: 15
+factor: 0.5
+min_lr: 1.0e-5
+epochs: 1000

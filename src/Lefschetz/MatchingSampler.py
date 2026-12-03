@@ -8,9 +8,9 @@ from typing import Literal, Union
 import torch
 from torch import Tensor
 
-from MorseMatching import MorseMatching, used_links
-from MuLefschetzComplex import MuLefschetzComplex
-from PairingGraph import PairingGraph
+from .MorseMatching import MorseMatching, used_links
+from .MuLefschetzComplex import MuLefschetzComplex
+from .PairingGraph import PairingGraph
 
 Scores = Union[
     Mapping[int, tuple[Tensor, Tensor]],

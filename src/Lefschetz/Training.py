@@ -1,0 +1,453 @@
+"""Training and evaluation (notes, Section 2.6).
+
+    from Lefschetz.Training import Config, fit
+    summary = fit(Config(dataset="zinc", seed=0, device="cuda"))
+
+Estimators: "rloo" (T1, the default: REINFORCE with the leave-one-out baseline over `copies` draws
+per complex, unbiased), "magic" (T2) and "value" (T3) gates, as ablations. Evaluation takes the MAP
+matching (eval_mode="map") or averages eval_copies samples (eval_mode="sample").
+
+Unbiasedness of T1 needs each graph's loss to depend on its own draws only: the model has no batch
+statistics after pooling, the advantages are not normalised, and the regularisers are folded into
+the advantage (rloo_loss). Gradient clipping (clip) rescales the whole update; it is off by default.
+
+A run lives in out/name/: config.json, metrics.jsonl (one line per epoch), last.pt (everything
+needed to resume), best.pt (best validation epoch) and summary.json. A run with an existing last.pt
+resumes from it (resume=True), so a SLURM job can be requeued; time_limit stops cleanly before the
+wall-clock limit.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+import os
+import random
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from .Datasets import Batch, Data, DatasetInfo, load, loader
+from .MatchingSampler import MatchingSample
+from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
+from .RLOO import rloo_loss
+
+
+@dataclass
+class Config:
+    """Every setting of a run. Defaults: ZINC, T1 with S = 4, the CWN / CIN++ optimisation protocol."""
+
+    # data
+    dataset: str = "zinc"
+    root: str = "data"
+    max_ring: Optional[int] = None          # molecules; default per dataset (Datasets.RING_DEFAULTS)
+    task: Optional[str] = None              # MANTRA: orientability | betti | name
+    features: str = "none"                  # MANTRA: none | degree
+    split_seed: int = 0                     # MANTRA
+    subdivide_test: bool = False            # MANTRA: also evaluate on the subdivided test set
+    # model
+    channels: int = 64
+    encoder_layers: int = 2
+    pools: int = 2
+    block_layers: int = 1
+    jk: str = "cat"                         # cat | last
+    readout: str = "sum"                    # sum | mean
+    head_layers: int = 2
+    dropout: float = 0.0
+    max_multiplicity: int = 4
+    scorer_layers: int = 2
+    pool_layers: int = 2
+    gap: Optional[float] = 4.0
+    span: Optional[float] = 30.0
+    merge: float = 0.0
+    rule: str = "mu"                        # mu | eps
+    sampler_dtype: str = "float64"          # float64 | float32
+    learn_scores: bool = True
+    # estimator (notes, Section 2.6)
+    estimator: str = "rloo"                 # rloo (T1) | magic (T2) | value (T3)
+    copies: int = 4                         # S, draws per complex: rloo needs >= 2; magic / value average them
+    entropy_weight: float = 0.0
+    ratio_weight: float = 0.0
+    ratio_target: float = 0.5
+    eval_mode: str = "map"                  # map | sample
+    eval_copies: int = 1                    # samples averaged when eval_mode = sample
+    # optimisation
+    epochs: int = 1000
+    batch_size: int = 128
+    eval_batch_size: int = 256
+    lr: float = 1e-3
+    weight_decay: float = 0.0
+    scheduler: str = "plateau"              # plateau | cosine | none
+    patience: int = 20                      # plateau
+    factor: float = 0.5                     # plateau
+    min_lr: float = 1e-5                    # plateau: stop once the learning rate falls below it
+    warmup_epochs: int = 0                  # cosine
+    clip: Optional[float] = None
+    # run
+    seed: int = 0
+    device: str = "cuda"                    # falls back to cpu when CUDA is unavailable
+    num_workers: int = 2
+    out: str = "runs"
+    name: Optional[str] = None              # default: dataset[-task]-seed
+    resume: bool = True
+    time_limit: Optional[float] = None      # hours of wall-clock time for this process
+    check_steps: int = 20                   # TrainabilityCheck window
+    tf32: bool = False                      # TF32 matmuls in the network (the sampler uses sampler_dtype)
+    eval_every: int = 1
+
+    def run_name(self) -> str:
+        if self.name:
+            return self.name
+        parts = [self.dataset] + ([self.task] if self.task else []) + [f"s{self.seed}"]
+        return "-".join(parts)
+
+    def replace(self, **changes) -> Config:
+        unknown = set(changes) - {f.name for f in dataclasses.fields(self)}
+        if unknown:
+            raise ValueError(f"unknown settings: {sorted(unknown)}")
+        return dataclasses.replace(self, **changes)
+
+    @classmethod
+    def from_file(cls, path: Optional[str] = None, overrides: Sequence[str] = ()) -> Config:
+        """A YAML file of settings, then `key=value` overrides (values parsed as YAML)."""
+        import yaml
+
+        values: dict[str, Any] = {}
+        if path:
+            with open(path) as f:
+                values.update(yaml.safe_load(f) or {})
+        for item in overrides:
+            key, _, raw = item.partition("=")
+            if not _:
+                raise ValueError(f"override {item!r} is not key=value")
+            values[key.strip()] = yaml.safe_load(raw)
+        return cls().replace(**values)
+
+
+# ------------------------------------------------------------------------- building blocks
+
+
+def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
+    if cfg.estimator not in ("rloo", "magic", "value"):
+        raise ValueError(f"unknown estimator {cfg.estimator!r}")
+    return EmpoolNet(
+        info.dim, info.in_channels, info.out_channels, channels=cfg.channels, encoder_layers=cfg.encoder_layers,
+        pools=cfg.pools, block_layers=cfg.block_layers, jk=cfg.jk, readout=cfg.readout, head_layers=cfg.head_layers,
+        dropout=cfg.dropout, max_multiplicity=cfg.max_multiplicity, gate="none" if cfg.estimator == "rloo" else cfg.estimator,
+        gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
+        pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,
+    )
+
+
+def per_graph_loss(pred: Tensor, y: Tensor, loss: str) -> Tensor:
+    """(N,) task loss of each row: mean over targets (NaN targets are ignored by bce)."""
+    if loss == "l1":
+        return (pred - y).abs().mean(1)
+    if loss == "mse":
+        return (pred - y).pow(2).mean(1)
+    if loss == "bce":
+        valid = ~torch.isnan(y)
+        terms = F.binary_cross_entropy_with_logits(pred, torch.nan_to_num(y), reduction="none")
+        return (terms * valid).sum(1) / valid.sum(1).clamp(min=1)
+    if loss == "ce":
+        return F.cross_entropy(pred, y.reshape(-1).long(), reduction="none")
+    raise ValueError(f"unknown loss {loss!r}")
+
+
+def scores(pred: Tensor, task: str) -> Tensor:
+    """Predictions in the space where metrics are computed and samples are averaged."""
+    if task in ("binary", "multilabel"):
+        return torch.sigmoid(pred)
+    if task == "multiclass":
+        return torch.softmax(pred, dim=1)
+    return pred
+
+
+def metrics(score: np.ndarray, y: np.ndarray, info: DatasetInfo) -> dict[str, float]:
+    """The dataset's metric (key "metric") and a few others, from scores (see scores()) and targets."""
+    out: dict[str, float] = {}
+    if info.metric == "mae":
+        out["metric"] = float(np.abs(score - y).mean())
+    elif info.metric in ("rocauc", "ap"):
+        from sklearn.metrics import average_precision_score, roc_auc_score
+
+        fn = roc_auc_score if info.metric == "rocauc" else average_precision_score
+        values = []
+        for t in range(y.shape[1]):  # OGB / LRGB: tasks with both classes present, averaged
+            valid = ~np.isnan(y[:, t])
+            if valid.any() and 0 < y[valid, t].sum() < valid.sum():
+                values.append(fn(y[valid, t], score[valid, t]))
+        out["metric"] = float(np.mean(values)) if values else float("nan")
+        if info.task == "binary":
+            out["accuracy"] = float(((score > 0.5) == (y > 0.5)).mean())
+    elif info.metric == "accuracy":
+        out["metric"] = float((score.argmax(1) == y.reshape(-1)).mean())
+        try:
+            from sklearn.metrics import roc_auc_score
+
+            present = np.unique(y)
+            if len(present) == score.shape[1]:
+                out["rocauc"] = float(roc_auc_score(y.reshape(-1), score, multi_class="ovr"))
+        except ValueError:
+            pass
+    elif info.metric == "betti_accuracy":  # MANTRA: regression, rounded
+        hit = np.rint(score) == y
+        for k in range(y.shape[1]):
+            out[f"betti_{k}"] = float(hit[:, k].mean())
+        out["exact"] = float(hit.all(1).mean())
+        out["metric"] = float(hit[:, 1:].mean()) if y.shape[1] > 1 else float(hit.mean())  # beta_0 is always 1
+    else:
+        raise ValueError(f"unknown metric {info.metric!r}")
+    return out
+
+
+def regularised(loss: Tensor, samples: Sequence[MatchingSample], cfg: Config) -> Tensor:
+    """loss - entropy_weight * H + ratio_weight * ratio terms, per graph, differentiated pathwise.
+    For the gate estimators (T2, T3); rloo_loss builds the same objective for T1."""
+    J = loss
+    if cfg.entropy_weight and samples:
+        J = J - cfg.entropy_weight * torch.stack([s.entropy for s in samples]).sum(0).to(loss.dtype)
+    if cfg.ratio_weight:
+        for s in samples:
+            for lv in s.levels.values():
+                n = lv.num_nodes
+                term = (lv.expected_roots.to(loss.dtype) / n.clamp(min=1) - cfg.ratio_target) ** 2
+                J = J + cfg.ratio_weight * torch.where(n > 0, term, 0.0)
+    return J
+
+
+class Stats:
+    """Running sums of detached tensors and host numbers, synchronised once when read."""
+
+    def __init__(self) -> None:
+        self.sums: dict[str, Any] = {}
+        self.counts: dict[str, int] = {}
+
+    def add(self, key: str, value, count: int = 1) -> None:
+        value = value.detach() if isinstance(value, Tensor) else value
+        self.sums[key] = self.sums.get(key, 0) + value * count
+        self.counts[key] = self.counts.get(key, 0) + count
+
+    def mean(self) -> dict[str, float]:
+        return {k: float(v) / self.counts[k] for k, v in self.sums.items()}
+
+
+def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, stats: Stats) -> Tensor:
+    """The tensor to backpropagate for one batch (already on the device); logs into stats."""
+    cx, B = batch.complex, batch.complex.num_graphs
+    rloo = cfg.estimator == "rloo" and model.needs_rloo  # False without pooling or with frozen scores
+    copies = cfg.copies if rloo or cfg.estimator != "rloo" else 1
+    if copies < (2 if rloo else 1):
+        raise ValueError(f"copies = {copies} is too small for estimator {cfg.estimator!r}")
+    out = model(cx, batch.x, copies=copies)
+    y = batch.y if copies == 1 else batch.y.repeat(copies, 1)
+    loss = per_graph_loss(out.prediction, y, info.loss)
+    if rloo:
+        result = rloo_loss(loss, out.samples, copies, cfg.entropy_weight, cfg.ratio_weight, cfg.ratio_target)
+        surrogate = result.surrogate
+        stats.add("objective", result.objective, B)
+        stats.add("entropy", result.entropy, B)
+    else:
+        J = regularised(loss, out.samples, cfg)
+        surrogate = J.mean()
+        stats.add("objective", J.detach().mean(), B)
+    stats.add("loss", loss.detach().mean(), B)
+    for i, sizes in enumerate(out.sizes):  # fraction of cells kept by each pooling layer, per dimension
+        for k, n in enumerate(sizes):
+            stats.add(f"kept{i + 1}_{k}", n / max(1, cx.num_cells[k] * copies), B)
+    return surrogate
+
+
+@torch.no_grad()
+def evaluate(model: EmpoolNet, batches, cfg: Config, info: DatasetInfo, device: torch.device) -> dict[str, float]:
+    """Metrics of one split: MAP matchings, or the average of eval_copies samples per complex."""
+    model.eval()
+    sample = cfg.eval_mode == "sample"
+    copies = cfg.eval_copies if sample else 1
+    all_scores, all_y, loss_sum, n = [], [], 0.0, 0
+    for batch in batches:
+        batch = batch.to(device, non_blocking=True)
+        B = batch.complex.num_graphs
+        out = model(batch.complex, batch.x, copies=copies, mode="sample" if sample else "map")
+        s = scores(out.prediction, info.task).view(copies, B, -1).mean(0)
+        if not sample:
+            loss_sum += float(per_graph_loss(out.prediction, batch.y, info.loss).sum())
+            n += B
+        all_scores.append(s.float().cpu())
+        all_y.append(batch.y.float().cpu())
+    result = metrics(torch.cat(all_scores).numpy(), torch.cat(all_y).numpy(), info)
+    if n:
+        result["loss"] = loss_sum / n
+    return result
+
+
+# ------------------------------------------------------------------------- the loop
+
+
+def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
+    """Train and evaluate one run; resumes from out/name/last.pt if present. Returns the summary."""
+    run_dir = os.path.join(cfg.out, cfg.run_name())
+    os.makedirs(run_dir, exist_ok=True)
+    device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    if cfg.tf32 and device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    _seed(cfg.seed)
+    started = time.time()
+
+    if data is None:
+        data = load(cfg.dataset, cfg.root, max_ring=cfg.max_ring, task=cfg.task, features=cfg.features,
+                    split_seed=cfg.split_seed, subdivide_test=cfg.subdivide_test)
+    info = data.info
+    model = build_model(cfg, info).to(device)
+    optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg.lr,
+                                 weight_decay=cfg.weight_decay)
+    scheduler = _scheduler(cfg, optimizer, info)
+    pin = device.type == "cuda"
+    train = loader(data, "train", cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, pin_memory=pin,
+                   seed=cfg.seed)
+    splits = [s for s in ("val", "test", "test_sd") if s in data.splits]
+    evals = {s: loader(data, s, cfg.eval_batch_size, num_workers=cfg.num_workers, pin_memory=pin) for s in splits}
+
+    state = {"epoch": 0, "best": None, "best_epoch": None, "best_metrics": None, "stopped": False}
+    last = os.path.join(run_dir, "last.pt")
+    if cfg.resume and os.path.exists(last):
+        saved = torch.load(last, map_location=device, weights_only=False)  # our own file
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        if scheduler is not None and saved["scheduler"] is not None:
+            scheduler.load_state_dict(saved["scheduler"])
+        state = saved["state"]
+        _set_rng(saved["rng"])
+        log(f"resumed {run_dir} at epoch {state['epoch']}")
+    else:
+        with open(os.path.join(run_dir, "config.json"), "w") as f:
+            json.dump(dataclasses.asdict(cfg), f, indent=2)
+        log(f"{run_dir}: {data!r}")
+        log(f"model: {count_parameters(model):,} trainable parameters on {device}")
+    if state["stopped"] or state["epoch"] >= cfg.epochs:  # finished; raise epochs to train further
+        return _finish(run_dir, state, model, cfg)
+
+    check = TrainabilityCheck(model, optimizer, cfg.check_steps) if state["epoch"] == 0 else None
+    if state["epoch"] == 0:
+        first = next(iter(evals["val"])).to(device)
+        check_deterministic(model, first.complex, first.x)
+    sign = 1.0 if info.higher_is_better else -1.0
+    while state["epoch"] < cfg.epochs:
+        epoch = state["epoch"]
+        _reseed(train, cfg.seed * 100_003 + epoch)
+        model.train()
+        stats, tick = Stats(), time.time()
+        for batch in train:
+            batch = batch.to(device, non_blocking=True)
+            surrogate = train_step(model, batch, cfg, info, stats)
+            optimizer.zero_grad(set_to_none=True)
+            surrogate.backward()
+            if check is not None:
+                check.before_step()
+            if cfg.clip:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
+            optimizer.step()
+            if check is not None:
+                check.after_step()
+        row: dict[str, Any] = {"epoch": epoch + 1, "lr": optimizer.param_groups[0]["lr"],
+                               **{f"train_{k}": v for k, v in stats.mean().items()}, "train_time": time.time() - tick}
+        if (epoch + 1) % cfg.eval_every == 0 or epoch + 1 == cfg.epochs:
+            tick = time.time()
+            for split, batches in evals.items():
+                row.update({f"{split}_{k}": v for k, v in evaluate(model, batches, cfg, info, device).items()})
+            row["eval_time"] = time.time() - tick
+            val = row["val_metric"]
+            if state["best"] is None or sign * val > sign * state["best"]:
+                state.update(best=val, best_epoch=epoch + 1,
+                             best_metrics={k: v for k, v in row.items() if k.startswith(("val_", "test"))})
+                torch.save({"model": model.state_dict(), "epoch": epoch + 1, "config": dataclasses.asdict(cfg)},
+                           os.path.join(run_dir, "best.pt"))
+            if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                scheduler.step(val)
+        if scheduler is not None and not isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+            scheduler.step()
+        state["epoch"] = epoch + 1
+        with open(os.path.join(run_dir, "metrics.jsonl"), "a") as f:
+            f.write(json.dumps(row) + "\n")
+        log(_line(row, info))
+        state["stopped"] = cfg.scheduler == "plateau" and optimizer.param_groups[0]["lr"] < cfg.min_lr
+        _save(last, model, optimizer, scheduler, state)
+        if state["stopped"]:
+            log(f"learning rate below {cfg.min_lr}: stopping")
+            break
+        if cfg.time_limit and (time.time() - started) / 3600 > cfg.time_limit and state["epoch"] < cfg.epochs:
+            log(f"time limit reached after epoch {state['epoch']}: run the same command to resume")
+            return {"done": False, "run_dir": run_dir, "epoch": state["epoch"]}
+    return _finish(run_dir, state, model, cfg)
+
+
+def _scheduler(cfg: Config, optimizer, info: DatasetInfo):
+    if cfg.scheduler == "plateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max" if info.higher_is_better else "min",
+                                                          factor=cfg.factor, patience=cfg.patience)
+    if cfg.scheduler == "cosine":
+        def factor(epoch: int) -> float:
+            if epoch < cfg.warmup_epochs:
+                return (epoch + 1) / (cfg.warmup_epochs + 1)
+            progress = (epoch - cfg.warmup_epochs) / max(1, cfg.epochs - cfg.warmup_epochs)
+            return 0.5 * (1 + math.cos(math.pi * min(1.0, progress)))
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+    if cfg.scheduler == "none":
+        return None
+    raise ValueError(f"unknown scheduler {cfg.scheduler!r}")
+
+
+def _line(row: Mapping[str, Any], info: DatasetInfo) -> str:
+    keep = ["epoch", "lr", "train_loss", "val_metric", "test_metric", "test_sd_metric", "train_time", "eval_time"]
+    kept = " ".join(f"kept{i}={row[f'train_kept{i}_0']:.2f}" for i in range(1, 9) if f"train_kept{i}_0" in row)
+    parts = [f"{k.replace('_metric', f'_{info.metric}')}={row[k]:.4g}" for k in keep if k in row]
+    return " ".join(parts + ([kept] if kept else []))
+
+
+def _seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def _rng() -> dict:
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def _set_rng(state: dict) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"].cpu())
+    if state["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+
+
+def _reseed(dl: torch.utils.data.DataLoader, seed: int) -> None:
+    """Each epoch's shuffle depends only on (seed, epoch), so resumed runs see the same batches."""
+    generator = getattr(getattr(dl.sampler, "sampler", None), "generator", None)
+    if generator is not None:
+        generator.manual_seed(seed)
+
+
+def _save(path: str, model, optimizer, scheduler, state: dict) -> None:
+    tmp = path + ".tmp"
+    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "scheduler": None if scheduler is None else scheduler.state_dict(), "state": state, "rng": _rng()}, tmp)
+    os.replace(tmp, path)  # atomic: a job killed while saving keeps the previous checkpoint
+
+
+def _finish(run_dir: str, state: dict, model, cfg: Config) -> dict:
+    summary = {"done": True, "run_dir": run_dir, "epochs": state["epoch"], "stopped_early": state["stopped"],
+               "best_epoch": state["best_epoch"], "best_val": state["best"], **(state["best_metrics"] or {}),
+               "parameters": count_parameters(model), "config": dataclasses.asdict(cfg)}
+    with open(os.path.join(run_dir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    return summary

@@ -1,0 +1,18 @@
+# ZINC-12k, ring lifting (CWN: rings up to 18), MAE. Optimisation as CWN / CIN++ (Adam 1e-3,
+# ReduceLROnPlateau 0.5 / 20, stop below 1e-5, batch 128). Parameter budget: 500k.
+dataset: zinc
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: sum
+dropout: 0.0
+estimator: rloo
+copies: 4
+batch_size: 128
+lr: 0.001
+scheduler: plateau
+patience: 20
+factor: 0.5
+min_lr: 1.0e-5
+epochs: 1000
