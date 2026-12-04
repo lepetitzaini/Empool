@@ -305,10 +305,14 @@ class TrainabilityCheck:
 
 
 @torch.no_grad()
-def check_deterministic(model: EmpoolNet, cx: MuLefschetzComplex, x: Inputs) -> None:
-    """Two eval passes (MAP matchings, no dropout) on the same batch must agree exactly.
+def check_deterministic(model: EmpoolNet, cx: MuLefschetzComplex, x: Inputs,
+                        rtol: float = 1e-3, atol: float = 1e-4) -> None:
+    """Two eval passes (MAP matchings, no dropout) on the same batch must agree.
 
-    Fails if a layer is built, or its weights drawn, inside forward. Restores the train/eval mode.
+    Fails if a layer is built, or its weights drawn, inside forward: fresh weights change the
+    output by amounts of the order of the output. On GPU, index_add_ sums with atomics in a
+    varying order, so the passes differ by float32 rounding (around 1e-6); hence the tolerance,
+    relative to the output scale. Restores the train/eval mode.
     """
     was_training = model.training
     model.eval()
@@ -317,7 +321,8 @@ def check_deterministic(model: EmpoolNet, cx: MuLefschetzComplex, x: Inputs) -> 
         second = model(cx, x).prediction
     finally:
         model.train(was_training)
-    if not torch.equal(first, second):
+    scale = max(1.0, first.abs().max().item())
+    if not torch.allclose(first, second, rtol=rtol, atol=atol * scale):
         diff = (first - second).abs().max().item()
-        raise RuntimeError(f"two eval passes on the same batch differ (max abs difference {diff:.3g}): "
-                           "is a module created or re-initialised in forward()?")
+        raise RuntimeError(f"two eval passes on the same batch differ (max abs difference {diff:.3g}, "
+                           f"output scale {scale:.3g}): is a module created or re-initialised in forward()?")

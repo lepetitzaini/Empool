@@ -11,6 +11,10 @@ Unbiasedness of T1 needs each graph's loss to depend on its own draws only: the 
 statistics after pooling, the advantages are not normalised, and the regularisers are folded into
 the advantage (rloo_loss). Gradient clipping (clip) rescales the whole update; it is off by default.
 
+Data loading runs in the main process by default (num_workers=0): a batch is a few vectorised
+gathers (under a millisecond for 128 molecules), and worker processes would only add start-up cost;
+on Windows each one would also receive its own copy of the dataset.
+
 A run lives in out/name/: config.json, metrics.jsonl (one line per epoch), last.pt (everything
 needed to resume), best.pt (best validation epoch) and summary.json. A run with an existing last.pt
 resumes from it (resume=True), so a SLURM job can be requeued; time_limit stops cleanly before the
@@ -91,8 +95,8 @@ class Config:
     clip: Optional[float] = None
     # run
     seed: int = 0
-    device: str = "cuda"                    # falls back to cpu when CUDA is unavailable
-    num_workers: int = 2
+    device: str = "cuda"                    # cuda, cuda:N or cpu
+    num_workers: int = 0                    # batches take < 1 ms to build; workers only add start-up cost
     out: str = "runs"
     name: Optional[str] = None              # default: dataset[-task]-seed
     resume: bool = True
@@ -120,7 +124,7 @@ class Config:
 
         values: dict[str, Any] = {}
         if path:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 values.update(yaml.safe_load(f) or {})
         for item in overrides:
             key, _, raw = item.partition("=")
@@ -294,7 +298,7 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
     """Train and evaluate one run; resumes from out/name/last.pt if present. Returns the summary."""
     run_dir = os.path.join(cfg.out, cfg.run_name())
     os.makedirs(run_dir, exist_ok=True)
-    device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    device = resolve_device(cfg.device)
     if cfg.tf32 and device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -327,7 +331,7 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
         _set_rng(saved["rng"])
         log(f"resumed {run_dir} at epoch {state['epoch']}")
     else:
-        with open(os.path.join(run_dir, "config.json"), "w") as f:
+        with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(dataclasses.asdict(cfg), f, indent=2)
         log(f"{run_dir}: {data!r}")
         log(f"model: {count_parameters(model):,} trainable parameters on {device}")
@@ -374,7 +378,7 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
         if scheduler is not None and not isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
             scheduler.step()
         state["epoch"] = epoch + 1
-        with open(os.path.join(run_dir, "metrics.jsonl"), "a") as f:
+        with open(os.path.join(run_dir, "metrics.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         log(_line(row, info))
         state["stopped"] = cfg.scheduler == "plateau" and optimizer.param_groups[0]["lr"] < cfg.min_lr
@@ -386,6 +390,16 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
             log(f"time limit reached after epoch {state['epoch']}: run the same command to resume")
             return {"done": False, "run_dir": run_dir, "epoch": state["epoch"]}
     return _finish(run_dir, state, model, cfg)
+
+
+def resolve_device(name: str) -> torch.device:
+    """The requested device; asking for CUDA without CUDA support is an error, not a silent CPU run."""
+    device = torch.device(name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        build = "a CPU-only build" if torch.version.cuda is None else f"built for CUDA {torch.version.cuda}"
+        raise RuntimeError(f"device={name!r} but torch {torch.__version__} is {build} or sees no GPU. "
+                           "Reinstall torch with --torch-backend=cuXXX (see nvidia-smi), or use device=cpu.")
+    return device
 
 
 def _scheduler(cfg: Config, optimizer, info: DatasetInfo):
@@ -448,6 +462,6 @@ def _finish(run_dir: str, state: dict, model, cfg: Config) -> dict:
     summary = {"done": True, "run_dir": run_dir, "epochs": state["epoch"], "stopped_early": state["stopped"],
                "best_epoch": state["best_epoch"], "best_val": state["best"], **(state["best_metrics"] or {}),
                "parameters": count_parameters(model), "config": dataclasses.asdict(cfg)}
-    with open(os.path.join(run_dir, "summary.json"), "w") as f:
+    with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary

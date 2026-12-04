@@ -12,7 +12,11 @@ dependencies = [
     "numpy",
     "networkx>=3.1",       # chordless_cycles(length_bound=...)
     "pyyaml",
-    "scikit-learn",        # ROC-AUC and AP, as the OGB / LRGB evaluators
+    "scikit-learn",
+    "torch_geometric>=2.1",
+    "ogb",
+    "torchvision",
+    "torchaudio"        # ROC-AUC and AP, as the OGB / LRGB evaluators
 ]
 
 [project.optional-dependencies]

@@ -1,2 +1,11 @@
 research-notes.md
 unzip/
+
+.venv/
+empool.egg-info/
+
+__pycache__/
+
+data/
+
+runs/

@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from Lefschetz.Datasets import load, loader  # noqa: E402
 from Lefschetz.Model import TrainabilityCheck, check_deterministic, count_parameters  # noqa: E402
-from Lefschetz.Training import Config, Stats, build_model, train_step  # noqa: E402
+from Lefschetz.Training import Config, Stats, build_model, resolve_device, train_step  # noqa: E402
 
 
 def main(argv: list[str]) -> None:
@@ -31,7 +31,7 @@ def main(argv: list[str]) -> None:
     extra = [a for a in argv if "=" in a]
     steps = next((int(a.split("=")[1]) for a in extra if a.startswith("steps=")), 20)
     cfg = Config.from_file(path, [a for a in extra if not a.startswith("steps=")])
-    device = torch.device(cfg.device if cfg.device != "cuda" or torch.cuda.is_available() else "cpu")
+    device = resolve_device(cfg.device)
     cuda = device.type == "cuda"
     if cuda:
         p = torch.cuda.get_device_properties(device)
