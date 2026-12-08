@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 
 from .MorseMatching import MorseMatching
-from .MuLefschetzComplex import MuLefschetzComplex
+from .MuLefschetzComplex import MuLefschetzComplex, gather_rows, vertex_pairs
 
 
 class Reduction:
@@ -62,8 +62,8 @@ class Reduction:
 def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -> Reduction:
     """Reduce matching.complex along the matching.
 
-    Host synchronisations: one for the new sizes, one per block for the coalesced
-    incidences, and a few per dimension that has o-trees (their vertex sets).
+    Both the signed incidence blocks and the sparse vertex supports are carried
+    to the critical cells. Support is used only for feature routing.
     """
     cx, d = matching.complex, matching.dim
     counts = matching.num_critical()
@@ -80,12 +80,11 @@ def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -
     index, plus, minus = {}, {}, {}
     for k in range(1, d + 1):
         index[k], plus[k], minus[k] = _transport(matching, new_id, counts, k)
-    reduced = MuLefschetzComplex(counts, index, plus, minus, graph, cx.num_graphs)
-
     target, o_tree = _targets(matching, new_id, offset)
-    split = {
-        j: _split(matching, new_id, offset, j, o_tree[j], weight_dtype) for j in range(d + 1)
-    }
+    sink = new_id[0][matching.root(1)] if d else new_id[0]
+    vertex_index = {k: _pooled_support(cx, k, new_id[k], target, offset, sink) for k in range(2, d + 1)}
+    reduced = MuLefschetzComplex(counts, index, plus, minus, graph, cx.num_graphs, vertex_index=vertex_index)
+    split = {j: _split(cx, j, o_tree[j], sink, counts[0], weight_dtype) for j in range(d + 1)}
     return Reduction(reduced, matching, new_id, offset, target, split)
 
 
@@ -187,36 +186,34 @@ def _scatter_where(base: Tensor, index: Tensor, values: Tensor, mask: Tensor) ->
     return out[:n]
 
 
-def _split(matching: MorseMatching, new_id: dict, offset: list[int], j: int, mask: Tensor, dtype):
-    """o-tree j-cells spread over the level-1 roots of their vertices, by vertex."""
-    cx = matching.complex
-    device = cx.device
+def _pooled_support(cx: MuLefschetzComplex, k: int, new_id: Tensor, target: dict,
+                    offset: list[int], sink: Tensor) -> Tensor:
+    """Union the supports of a critical k-cell, its dual tree nodes and its used links.
+
+    Each vertex is pushed to its new primal root. A sink occurs once per new
+    cell, even when several old members or vertices reach it.
+    """
+    if offset[k] == offset[k + 1]:
+        return sink.new_empty((2, 0))
+    cell, vertex = cx.vertex_support(k)
+    link, link_vertex = cx.vertex_support(k - 1)
+    owner = torch.where(new_id >= 0, offset[k] + new_id, target[k])
+    dest = torch.cat([owner[cell], target[k - 1][link]])
+    vertices = torch.cat([vertex, link_vertex])
+    keep = ((dest >= offset[k]) & (dest < offset[k + 1])).nonzero().squeeze(1)
+    return vertex_pairs(dest[keep] - offset[k], sink[vertices[keep]], offset[1])
+
+
+def _split(cx: MuLefschetzComplex, j: int, mask: Tensor, sink: Tensor, num_sinks: int, dtype):
+    """Give each distinct current vertex one vote, then sum votes at coincident sinks."""
     src = mask.nonzero().squeeze(1)
     if src.numel() == 0:
-        empty = torch.zeros(0, dtype=torch.long, device=device)
-        return empty, empty, torch.zeros(0, dtype=dtype, device=device)
-    owner, cell = src, src
-    for i in range(j, 0, -1):  # descend to the vertices, one block at a time
-        owner, cell = _faces(cx, i, owner, cell)
-        key = torch.unique(owner * cx.num_cells[i - 1] + cell)
-        owner, cell = key // cx.num_cells[i - 1], key % cx.num_cells[i - 1]
-    sink = offset[0] + new_id[0][matching.root(1)[cell]]
-    num_vertices = torch.zeros(cx.num_cells[j], dtype=dtype, device=device)
-    num_vertices.index_add_(0, owner, torch.ones(owner.shape[0], dtype=dtype, device=device))
-    share = 1.0 / num_vertices[owner]
-    key, group = torch.unique(owner * (offset[-1] + 1) + sink, return_inverse=True)
-    weight = torch.zeros(key.shape[0], dtype=dtype, device=device).index_add_(0, group, share)
-    return key // (offset[-1] + 1), key % (offset[-1] + 1), weight
-
-
-def _faces(cx: MuLefschetzComplex, i: int, owner: Tensor, cell: Tensor):
-    """For pairs (owner, i-cell), all pairs (owner, face) over the faces of the cell.
-    Rows of block i are contiguous (sorted), so faces are a gather; one synchronisation."""
-    rows, cols = cx.mu_index[i]
-    ptr = torch.searchsorted(rows, torch.arange(cx.num_cells[i] + 1, device=rows.device))
-    start = ptr[cell]
-    reps = ptr[cell + 1] - start
-    total = int(reps.sum())
-    which = torch.repeat_interleave(torch.arange(cell.shape[0], device=rows.device), reps, output_size=total)
-    base = torch.repeat_interleave(start - (reps.cumsum(0) - reps), reps, output_size=total)
-    return owner[which], cols[base + torch.arange(total, device=rows.device)]
+        return src, src, src.new_empty(0, dtype=dtype)
+    owner, vertex, degree = gather_rows(cx.vertex_support(j), src)
+    if bool((degree == 0).any()):
+        raise ValueError(f"o-tree {j}-cell has no vertex support; supply its geometric incidence or vertex_index")
+    key, votes = torch.unique(owner * num_sinks + sink[vertex], return_counts=True)
+    row = key // num_sinks
+    precision = torch.float64 if dtype == torch.float64 else torch.float32
+    weight = votes.to(precision) / degree[row]
+    return src[row], key % num_sinks, weight.to(dtype)

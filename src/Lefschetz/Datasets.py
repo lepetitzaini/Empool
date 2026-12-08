@@ -104,15 +104,25 @@ class ComplexStore:
     num_cells: (G, d + 1). Block k: mu_index[k] (2, nnz) local indices (int16, or int32 for complexes
     with 2^15 cells or more in a dimension), mu_plus[k] and mu_minus[k] (int8), inc_ptr[k] (G + 1,)
     offsets. Inputs x[k]: (total k-cells, width) in a compact
-    dtype, or None. Targets y: (G, targets).
+    dtype, or None. Targets y: (G, targets). Materialised higher-cell vertex
+    supports use the same local COO layout and their own per-graph offsets.
+    Raw input caches may omit them and derive support from the incidence blocks.
     """
 
     def __init__(self, num_cells: Tensor, mu_index: dict, mu_plus: dict, mu_minus: dict, inc_ptr: dict,
-                 x: list[Optional[Tensor]], y: Tensor) -> None:
+                 x: list[Optional[Tensor]], y: Tensor, vertex_index: Optional[dict] = None,
+                 vertex_ptr: Optional[dict] = None) -> None:
         self.num_cells, self.mu_index, self.mu_plus, self.mu_minus = num_cells, mu_index, mu_plus, mu_minus
         self.inc_ptr, self.x, self.y = inc_ptr, x, y
+        self.vertex_index = {} if vertex_index is None else vertex_index
+        self.vertex_ptr = {} if vertex_ptr is None else vertex_ptr
         zero = torch.zeros(1, 1, dtype=torch.long)
         self.cell_ptr = torch.cat([zero.expand(1, num_cells.shape[1]), num_cells.cumsum(0)])  # (G + 1, d + 1)
+
+    def __setstate__(self, state: dict) -> None:
+        """Also accept whole stores pickled before sparse supports were added."""
+        self.vertex_index, self.vertex_ptr = {}, {}
+        vars(self).update(state)
 
     @property
     def dim(self) -> int:
@@ -134,7 +144,7 @@ class ComplexStore:
         index, plus, minus, ptr = {}, {}, {}, {}
         for k in range(1, d + 1):
             nnz = torch.tensor([c.mu_index[k].shape[1] for c in complexes], dtype=torch.long)
-            ptr[k] = torch.cat([torch.zeros(1, dtype=torch.long), nnz.cumsum(0)])
+            ptr[k] = _offsets(nnz)
             index[k] = _index_dtype(torch.cat([c.mu_index[k] for c in complexes], 1))
             p = torch.cat([c.mu_plus[k] for c in complexes])
             m = torch.cat([c.mu_minus[k] for c in complexes])
@@ -150,7 +160,12 @@ class ComplexStore:
             if any(t is None for t in parts):
                 raise ValueError(f"inputs of dimension {k} are missing for some complexes")
             feats.append(_compact(torch.cat([t if t.dim() == 2 else t.unsqueeze(1) for t in parts])))
-        return cls(num_cells, index, plus, minus, ptr, feats, y)
+        vertex_index, vertex_ptr = {}, {}
+        for k in sorted({k for c in complexes for k in c.vertex_index}):
+            blocks = [c.vertex_support(k) for c in complexes]
+            vertex_index[k] = _index_dtype(torch.cat(blocks, dim=1))
+            vertex_ptr[k] = _offsets(torch.tensor([b.shape[1] for b in blocks], dtype=torch.long))
+        return cls(num_cells, index, plus, minus, ptr, feats, y, vertex_index, vertex_ptr)
 
     def batch(self, ids: Sequence[int] | Tensor) -> Batch:
         """The batch of the graphs `ids`, in that order."""
@@ -160,12 +175,15 @@ class ComplexStore:
         totals = cells.sum(0).tolist()
         start = cells.cumsum(0) - cells  # each graph's first cell in the batch
         graph = {k: torch.repeat_interleave(torch.arange(B), cells[:, k], output_size=totals[k]) for k in range(d + 1)}
+
+        def gather(block: Tensor, ptr: Tensor, k: int, lower: int) -> tuple[Tensor, Tensor]:
+            sel, count = _ranges(ptr, ids)
+            shift = torch.repeat_interleave(start[:, [k, lower]].T, count, dim=1, output_size=sel.numel())
+            return block[:, sel].long() + shift, sel
+
         index, plus, minus = {}, {}, {}
         for k in range(1, d + 1):
-            sel, count = _ranges(self.inc_ptr[k], ids)
-            shift = torch.stack([torch.repeat_interleave(start[:, k], count, output_size=sel.shape[0]),
-                                 torch.repeat_interleave(start[:, k - 1], count, output_size=sel.shape[0])])
-            index[k] = self.mu_index[k][:, sel].long() + shift
+            index[k], sel = gather(self.mu_index[k], self.inc_ptr[k], k, k - 1)
             plus[k] = self.mu_plus[k][sel].long()
             minus[k] = self.mu_minus[k][sel].long()
         x = []
@@ -175,12 +193,16 @@ class ComplexStore:
                 continue
             t = self.x[k][_ranges(self.cell_ptr[:, k], ids)[0]]
             x.append(t.float() if t.is_floating_point() else t.long())
-        cx = MuLefschetzComplex(totals, index, plus, minus, graph, B)
+        vertex_index = {k: gather(block, self.vertex_ptr[k], k, 0)[0] for k, block in self.vertex_index.items()}
+        cx = MuLefschetzComplex(totals, index, plus, minus, graph, B, vertex_index=vertex_index)
         return Batch(cx, x, self.y[ids], ids)
 
     def state(self) -> dict:
-        return {"num_cells": self.num_cells, "mu_index": self.mu_index, "mu_plus": self.mu_plus,
-                "mu_minus": self.mu_minus, "inc_ptr": self.inc_ptr, "x": self.x, "y": self.y}
+        state = {"num_cells": self.num_cells, "mu_index": self.mu_index, "mu_plus": self.mu_plus,
+                 "mu_minus": self.mu_minus, "inc_ptr": self.inc_ptr, "x": self.x, "y": self.y}
+        if self.vertex_index:
+            state.update(vertex_index=self.vertex_index, vertex_ptr=self.vertex_ptr)
+        return state
 
     @classmethod
     def from_state(cls, state: dict) -> ComplexStore:
@@ -196,10 +218,33 @@ class ComplexStore:
             plus[k] = torch.cat([s.mu_plus[k] for s in stores])
             minus[k] = torch.cat([s.mu_minus[k] for s in stores])
             nnz = torch.cat([s.inc_ptr[k].diff() for s in stores])
-            ptr[k] = torch.cat([torch.zeros(1, dtype=torch.long), nnz.cumsum(0)])
+            ptr[k] = _offsets(nnz)
+        vertex_index, vertex_ptr = {}, {}
+        for k in sorted({k for s in stores for k in s.vertex_index}):
+            parts = [s._local_vertex_support(k) for s in stores]
+            vertex_index[k] = _index_dtype(torch.cat([block for block, _ in parts], dim=1))
+            vertex_ptr[k] = _offsets(torch.cat([nnz for _, nnz in parts]))
         x = [None if stores[0].x[k] is None else _compact(torch.cat([s.x[k] for s in stores])) for k in range(d + 1)]
         return cls(torch.cat([s.num_cells for s in stores]), index, plus, minus, ptr, x,
-                   torch.cat([s.y for s in stores]))
+                   torch.cat([s.y for s in stores]), vertex_index, vertex_ptr)
+
+    def _local_vertex_support(self, k: int) -> tuple[Tensor, Tensor]:
+        """Local support and per-graph lengths for concatenation with an explicitly supported store."""
+        if k in self.vertex_index:
+            return self.vertex_index[k], self.vertex_ptr[k].diff()
+        # Derive a missing raw block in bounded batches, then undo the batch offsets.
+        blocks, sizes = [], []
+        for first in range(0, len(self), 256):
+            ids = torch.arange(first, min(first + 256, len(self)))
+            cx = self.batch(ids).complex
+            cell, vertex = cx.vertex_support(k)
+            graph = cx.graph[k][cell]
+            start = self.cell_ptr[ids] - self.cell_ptr[first]
+            blocks.append(_index_dtype(torch.stack([cell - start[graph, k], vertex - start[graph, 0]])))
+            sizes.append(torch.bincount(graph, minlength=len(ids)))
+        if not blocks:
+            return self.mu_index[k][:, :0], self.num_cells[:, k]
+        return torch.cat(blocks, dim=1), torch.cat(sizes)
 
 
 @dataclass
@@ -510,6 +555,10 @@ def _stratified(strata: Sequence, fractions: tuple[float, ...], seed: int) -> di
 # ------------------------------------------------------------------------- helpers
 
 
+def _offsets(lengths: Tensor) -> Tensor:
+    return torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+
+
 def _ranges(ptr: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
     """Concatenation of the index ranges [ptr[i], ptr[i + 1]) over i in ids, and their lengths."""
     start = ptr[ids]
@@ -544,16 +593,20 @@ def _pack(cx: MuLefschetzComplex, x: Sequence[Optional[Tensor]]) -> tuple:
     """A single complex and its inputs as numpy arrays: worker processes return these, since
     returning many small tensors through shared memory runs out of file descriptors."""
     blocks = [(cx.mu_index[k].numpy(), cx.mu_plus[k].numpy(), cx.mu_minus[k].numpy()) for k in range(1, cx.dim + 1)]
-    return cx.num_cells, blocks, [None if t is None else t.numpy() for t in x]
+    item = (cx.num_cells, blocks, [None if t is None else t.numpy() for t in x])
+    if cx.vertex_index:
+        return (*item, {k: v.numpy() for k, v in cx.vertex_index.items()})
+    return item
 
 
 def _unpack_all(packed: list) -> tuple[list[MuLefschetzComplex], list[list[Optional[Tensor]]]]:
     complexes, inputs = [], []
-    for num_cells, blocks, x in packed:
+    for num_cells, blocks, x, *support in packed:
         index = {k + 1: torch.from_numpy(b[0]) for k, b in enumerate(blocks)}
         plus = {k + 1: torch.from_numpy(b[1]) for k, b in enumerate(blocks)}
         minus = {k + 1: torch.from_numpy(b[2]) for k, b in enumerate(blocks)}
-        complexes.append(MuLefschetzComplex(num_cells, index, plus, minus))
+        vertex_index = {k: torch.from_numpy(v) for k, v in support[0].items()} if support else {}
+        complexes.append(MuLefschetzComplex(num_cells, index, plus, minus, vertex_index=vertex_index))
         inputs.append([None if t is None else torch.from_numpy(t) for t in x])
     return complexes, inputs
 

@@ -1,0 +1,635 @@
+diff --git a/src/Lefschetz/Datasets.py b/src/Lefschetz/Datasets.py
+index 02240689e9dadcf7f23dfa3e19e65b2c70e0e2e9..44f5b628d2835556f75762c7f783a582784bfff3 100644
+--- a/src/Lefschetz/Datasets.py
++++ b/src/Lefschetz/Datasets.py
+@@ -104,16 +104,26 @@ class ComplexStore:
+     num_cells: (G, d + 1). Block k: mu_index[k] (2, nnz) local indices (int16, or int32 for complexes
+     with 2^15 cells or more in a dimension), mu_plus[k] and mu_minus[k] (int8), inc_ptr[k] (G + 1,)
+     offsets. Inputs x[k]: (total k-cells, width) in a compact
+-    dtype, or None. Targets y: (G, targets).
++    dtype, or None. Targets y: (G, targets). Materialised higher-cell vertex
++    supports use the same local COO layout and their own per-graph offsets.
++    Raw input caches may omit them and derive support from the incidence blocks.
+     """
+ 
+     def __init__(self, num_cells: Tensor, mu_index: dict, mu_plus: dict, mu_minus: dict, inc_ptr: dict,
+-                 x: list[Optional[Tensor]], y: Tensor) -> None:
++                 x: list[Optional[Tensor]], y: Tensor, vertex_index: Optional[dict] = None,
++                 vertex_ptr: Optional[dict] = None) -> None:
+         self.num_cells, self.mu_index, self.mu_plus, self.mu_minus = num_cells, mu_index, mu_plus, mu_minus
+         self.inc_ptr, self.x, self.y = inc_ptr, x, y
++        self.vertex_index = {} if vertex_index is None else vertex_index
++        self.vertex_ptr = {} if vertex_ptr is None else vertex_ptr
+         zero = torch.zeros(1, 1, dtype=torch.long)
+         self.cell_ptr = torch.cat([zero.expand(1, num_cells.shape[1]), num_cells.cumsum(0)])  # (G + 1, d + 1)
+ 
++    def __setstate__(self, state: dict) -> None:
++        """Also accept whole stores pickled before sparse supports were added."""
++        self.vertex_index, self.vertex_ptr = {}, {}
++        vars(self).update(state)
++
+     @property
+     def dim(self) -> int:
+         return self.num_cells.shape[1] - 1
+@@ -134,7 +144,7 @@ class ComplexStore:
+         index, plus, minus, ptr = {}, {}, {}, {}
+         for k in range(1, d + 1):
+             nnz = torch.tensor([c.mu_index[k].shape[1] for c in complexes], dtype=torch.long)
+-            ptr[k] = torch.cat([torch.zeros(1, dtype=torch.long), nnz.cumsum(0)])
++            ptr[k] = _offsets(nnz)
+             index[k] = _index_dtype(torch.cat([c.mu_index[k] for c in complexes], 1))
+             p = torch.cat([c.mu_plus[k] for c in complexes])
+             m = torch.cat([c.mu_minus[k] for c in complexes])
+@@ -150,7 +160,12 @@ class ComplexStore:
+             if any(t is None for t in parts):
+                 raise ValueError(f"inputs of dimension {k} are missing for some complexes")
+             feats.append(_compact(torch.cat([t if t.dim() == 2 else t.unsqueeze(1) for t in parts])))
+-        return cls(num_cells, index, plus, minus, ptr, feats, y)
++        vertex_index, vertex_ptr = {}, {}
++        for k in sorted({k for c in complexes for k in c.vertex_index}):
++            blocks = [c.vertex_support(k) for c in complexes]
++            vertex_index[k] = _index_dtype(torch.cat(blocks, dim=1))
++            vertex_ptr[k] = _offsets(torch.tensor([b.shape[1] for b in blocks], dtype=torch.long))
++        return cls(num_cells, index, plus, minus, ptr, feats, y, vertex_index, vertex_ptr)
+ 
+     def batch(self, ids: Sequence[int] | Tensor) -> Batch:
+         """The batch of the graphs `ids`, in that order."""
+@@ -160,12 +175,15 @@ class ComplexStore:
+         totals = cells.sum(0).tolist()
+         start = cells.cumsum(0) - cells  # each graph's first cell in the batch
+         graph = {k: torch.repeat_interleave(torch.arange(B), cells[:, k], output_size=totals[k]) for k in range(d + 1)}
++
++        def gather(block: Tensor, ptr: Tensor, k: int, lower: int) -> tuple[Tensor, Tensor]:
++            sel, count = _ranges(ptr, ids)
++            shift = torch.repeat_interleave(start[:, [k, lower]].T, count, dim=1, output_size=sel.numel())
++            return block[:, sel].long() + shift, sel
++
+         index, plus, minus = {}, {}, {}
+         for k in range(1, d + 1):
+-            sel, count = _ranges(self.inc_ptr[k], ids)
+-            shift = torch.stack([torch.repeat_interleave(start[:, k], count, output_size=sel.shape[0]),
+-                                 torch.repeat_interleave(start[:, k - 1], count, output_size=sel.shape[0])])
+-            index[k] = self.mu_index[k][:, sel].long() + shift
++            index[k], sel = gather(self.mu_index[k], self.inc_ptr[k], k, k - 1)
+             plus[k] = self.mu_plus[k][sel].long()
+             minus[k] = self.mu_minus[k][sel].long()
+         x = []
+@@ -175,12 +193,16 @@ class ComplexStore:
+                 continue
+             t = self.x[k][_ranges(self.cell_ptr[:, k], ids)[0]]
+             x.append(t.float() if t.is_floating_point() else t.long())
+-        cx = MuLefschetzComplex(totals, index, plus, minus, graph, B)
++        vertex_index = {k: gather(block, self.vertex_ptr[k], k, 0)[0] for k, block in self.vertex_index.items()}
++        cx = MuLefschetzComplex(totals, index, plus, minus, graph, B, vertex_index=vertex_index)
+         return Batch(cx, x, self.y[ids], ids)
+ 
+     def state(self) -> dict:
+-        return {"num_cells": self.num_cells, "mu_index": self.mu_index, "mu_plus": self.mu_plus,
+-                "mu_minus": self.mu_minus, "inc_ptr": self.inc_ptr, "x": self.x, "y": self.y}
++        state = {"num_cells": self.num_cells, "mu_index": self.mu_index, "mu_plus": self.mu_plus,
++                 "mu_minus": self.mu_minus, "inc_ptr": self.inc_ptr, "x": self.x, "y": self.y}
++        if self.vertex_index:
++            state.update(vertex_index=self.vertex_index, vertex_ptr=self.vertex_ptr)
++        return state
+ 
+     @classmethod
+     def from_state(cls, state: dict) -> ComplexStore:
+@@ -196,10 +218,33 @@ class ComplexStore:
+             plus[k] = torch.cat([s.mu_plus[k] for s in stores])
+             minus[k] = torch.cat([s.mu_minus[k] for s in stores])
+             nnz = torch.cat([s.inc_ptr[k].diff() for s in stores])
+-            ptr[k] = torch.cat([torch.zeros(1, dtype=torch.long), nnz.cumsum(0)])
++            ptr[k] = _offsets(nnz)
++        vertex_index, vertex_ptr = {}, {}
++        for k in sorted({k for s in stores for k in s.vertex_index}):
++            parts = [s._local_vertex_support(k) for s in stores]
++            vertex_index[k] = _index_dtype(torch.cat([block for block, _ in parts], dim=1))
++            vertex_ptr[k] = _offsets(torch.cat([nnz for _, nnz in parts]))
+         x = [None if stores[0].x[k] is None else _compact(torch.cat([s.x[k] for s in stores])) for k in range(d + 1)]
+         return cls(torch.cat([s.num_cells for s in stores]), index, plus, minus, ptr, x,
+-                   torch.cat([s.y for s in stores]))
++                   torch.cat([s.y for s in stores]), vertex_index, vertex_ptr)
++
++    def _local_vertex_support(self, k: int) -> tuple[Tensor, Tensor]:
++        """Local support and per-graph lengths for concatenation with an explicitly supported store."""
++        if k in self.vertex_index:
++            return self.vertex_index[k], self.vertex_ptr[k].diff()
++        # Derive a missing raw block in bounded batches, then undo the batch offsets.
++        blocks, sizes = [], []
++        for first in range(0, len(self), 256):
++            ids = torch.arange(first, min(first + 256, len(self)))
++            cx = self.batch(ids).complex
++            cell, vertex = cx.vertex_support(k)
++            graph = cx.graph[k][cell]
++            start = self.cell_ptr[ids] - self.cell_ptr[first]
++            blocks.append(_index_dtype(torch.stack([cell - start[graph, k], vertex - start[graph, 0]])))
++            sizes.append(torch.bincount(graph, minlength=len(ids)))
++        if not blocks:
++            return self.mu_index[k][:, :0], self.num_cells[:, k]
++        return torch.cat(blocks, dim=1), torch.cat(sizes)
+ 
+ 
+ @dataclass
+@@ -510,6 +555,10 @@ def _stratified(strata: Sequence, fractions: tuple[float, ...], seed: int) -> di
+ # ------------------------------------------------------------------------- helpers
+ 
+ 
++def _offsets(lengths: Tensor) -> Tensor:
++    return torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
++
++
+ def _ranges(ptr: Tensor, ids: Tensor) -> tuple[Tensor, Tensor]:
+     """Concatenation of the index ranges [ptr[i], ptr[i + 1]) over i in ids, and their lengths."""
+     start = ptr[ids]
+@@ -544,16 +593,20 @@ def _pack(cx: MuLefschetzComplex, x: Sequence[Optional[Tensor]]) -> tuple:
+     """A single complex and its inputs as numpy arrays: worker processes return these, since
+     returning many small tensors through shared memory runs out of file descriptors."""
+     blocks = [(cx.mu_index[k].numpy(), cx.mu_plus[k].numpy(), cx.mu_minus[k].numpy()) for k in range(1, cx.dim + 1)]
+-    return cx.num_cells, blocks, [None if t is None else t.numpy() for t in x]
++    item = (cx.num_cells, blocks, [None if t is None else t.numpy() for t in x])
++    if cx.vertex_index:
++        return (*item, {k: v.numpy() for k, v in cx.vertex_index.items()})
++    return item
+ 
+ 
+ def _unpack_all(packed: list) -> tuple[list[MuLefschetzComplex], list[list[Optional[Tensor]]]]:
+     complexes, inputs = [], []
+-    for num_cells, blocks, x in packed:
++    for num_cells, blocks, x, *support in packed:
+         index = {k + 1: torch.from_numpy(b[0]) for k, b in enumerate(blocks)}
+         plus = {k + 1: torch.from_numpy(b[1]) for k, b in enumerate(blocks)}
+         minus = {k + 1: torch.from_numpy(b[2]) for k, b in enumerate(blocks)}
+-        complexes.append(MuLefschetzComplex(num_cells, index, plus, minus))
++        vertex_index = {k: torch.from_numpy(v) for k, v in support[0].items()} if support else {}
++        complexes.append(MuLefschetzComplex(num_cells, index, plus, minus, vertex_index=vertex_index))
+         inputs.append([None if t is None else torch.from_numpy(t) for t in x])
+     return complexes, inputs
+ 
+diff --git a/src/Lefschetz/Homology.py b/src/Lefschetz/Homology.py
+index 9106afd3eb0b7db0a73392df5d5412f401d02d52..3a14ed25fbae58da28d1f52e25db6abc7d53be42 100644
+--- a/src/Lefschetz/Homology.py
++++ b/src/Lefschetz/Homology.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import numpy as np
+ import torch
++from torch import Tensor
+ 
+ from .MuLefschetzComplex import MuLefschetzComplex
+ 
+@@ -29,14 +30,18 @@ def unbatch(cx: MuLefschetzComplex) -> list[MuLefschetzComplex]:
+     out = []
+     for g in range(cx.num_graphs):
+         num_cells = [ptr[k][g + 1] - ptr[k][g] for k in range(cx.dim + 1)]
++
++        def local(block: Tensor, k: int, lower: int) -> tuple[Tensor, slice]:
++            lo, hi = torch.searchsorted(block[0], torch.tensor(ptr[k][g:g + 2])).tolist()
++            shift = block.new_tensor([[ptr[k][g]], [ptr[lower][g]]])
++            return block[:, lo:hi] - shift, slice(lo, hi)
++
+         index, plus, minus = {}, {}, {}
+         for k in range(1, cx.dim + 1):
+-            rows = cx.mu_index[k][0]
+-            lo, hi = torch.searchsorted(rows, torch.tensor([ptr[k][g], ptr[k][g + 1]])).tolist()
+-            shift = torch.tensor([[ptr[k][g]], [ptr[k - 1][g]]])
+-            index[k] = cx.mu_index[k][:, lo:hi] - shift
+-            plus[k], minus[k] = cx.mu_plus[k][lo:hi], cx.mu_minus[k][lo:hi]
+-        out.append(MuLefschetzComplex(num_cells, index, plus, minus))
++            index[k], entries = local(cx.mu_index[k], k, k - 1)
++            plus[k], minus[k] = cx.mu_plus[k][entries], cx.mu_minus[k][entries]
++        vertex_index = {k: local(block, k, 0)[0] for k, block in cx.vertex_index.items()}
++        out.append(MuLefschetzComplex(num_cells, index, plus, minus, vertex_index=vertex_index))
+     return out
+ 
+ 
+diff --git a/src/Lefschetz/MuLefschetzComplex.py b/src/Lefschetz/MuLefschetzComplex.py
+index 61d8bf3d9a5650eeecd1776814a958b739b16963..1a083321849a0f7fb89316e7b5e7ee6c924a300b 100644
+--- a/src/Lefschetz/MuLefschetzComplex.py
++++ b/src/Lefschetz/MuLefschetzComplex.py
+@@ -17,18 +17,24 @@ class MuLefschetzComplex:
+     (tau, sigma) and without repeats; mu_plus[k] and mu_minus[k] hold the two counts.
+     kappa = |mu| mod 2 and eps = mu+ - mu- are derived, never stored.
+ 
++    vertex_support(k) lists distinct (k-cell, current vertex) pairs in sorted COO
++    order. Vertices support themselves and edges use mu_index[1], so a loop
++    contributes its base vertex once. For k >= 2, regular inputs derive
++    support from their faces on first use. Supply vertex_index[k] when the
++    incidence blocks alone cannot recover it, as happens after Morse reduction.
++
+     A batch is the disjoint union of its complexes: graph[k] gives the graph of each
+     k-cell, and the cells of each graph are contiguous, in increasing graph order.
+     A single complex is a batch of one.
+ 
+     Sizes (num_cells, num_graphs) are Python ints on purpose: they are needed on the
+-    host to allocate tensors, so reading them never waits for the GPU. All other
+-    methods except validate() run on the tensors' device without synchronising.
++    host to allocate tensors, so reading them never waits for the GPU. Computing
++    new sparse support blocks and validating the complex can synchronise.
+ 
+     Instances are treated as immutable: operations return new complexes.
+     """
+ 
+-    __slots__ = ("num_cells", "mu_index", "mu_plus", "mu_minus", "graph", "num_graphs")
++    __slots__ = ("num_cells", "mu_index", "mu_plus", "mu_minus", "graph", "num_graphs", "vertex_index")
+ 
+     def __init__(
+         self,
+@@ -38,6 +44,8 @@ class MuLefschetzComplex:
+         mu_minus: Mapping[int, Tensor],
+         graph: Mapping[int, Tensor] | None = None,
+         num_graphs: int = 1,
++        *,
++        vertex_index: Mapping[int, Tensor] | None = None,
+     ) -> None:
+         self.num_cells = [int(n) for n in num_cells]
+         self.mu_index = dict(mu_index)
+@@ -52,6 +60,16 @@ class MuLefschetzComplex:
+             num_graphs = 1
+         self.graph = dict(graph)
+         self.num_graphs = int(num_graphs)
++        self.vertex_index = {} if vertex_index is None else dict(vertex_index)
++
++    def __setstate__(self, state) -> None:
++        """Restore slotted complexes, including inputs saved before vertex_index existed."""
++        attributes, slots = state
++        self.vertex_index = {}
++        for name, value in slots.items():
++            setattr(self, name, value)
++        if attributes:
++            vars(self).update(attributes)
+ 
+     # ----------------------------------------------------------------- basics
+ 
+@@ -92,6 +110,21 @@ class MuLefschetzComplex:
+             self.mu_index[k], values, size, check_invariants=False, is_coalesced=True
+         )
+ 
++    def vertex_support(self, k: int) -> Tensor:
++        """Sorted (2, nnz) long tensor of cell IDs and their distinct vertex IDs."""
++        if not 0 <= k <= self.dim:
++            raise ValueError(f"dimension {k} outside 0..{self.dim}")
++        if k == 0:
++            vertices = torch.arange(self.num_cells[0], device=self.device)
++            return torch.stack([vertices, vertices])
++        if k == 1:
++            return self.mu_index[1]
++        if k not in self.vertex_index:
++            cell, face = self.mu_index[k]
++            entry, vertex, _ = gather_rows(self.vertex_support(k - 1), face)
++            self.vertex_index[k] = vertex_pairs(cell[entry], vertex, self.num_cells[0])
++        return self.vertex_index[k]
++
+     # ---------------------------------------------------------------- batches
+ 
+     def ptr(self, k: int) -> Tensor:
+@@ -124,19 +157,19 @@ class MuLefschetzComplex:
+             + torch.repeat_interleave(graph_offset, cells[:, k]).to(device)
+             for k in range(d + 1)
+         }
++        def join(blocks: list[Tensor], k: int, lower: int) -> Tensor:
++            nnz = torch.tensor([b.shape[1] for b in blocks], dtype=torch.long)
++            shift = torch.repeat_interleave(cell_offset[:, [k, lower]].T, nnz, dim=1).to(device)
++            return torch.cat(blocks, dim=1) + shift
++
+         index, plus, minus = {}, {}, {}
+         for k in range(1, d + 1):
+-            nnz = torch.tensor([c.mu_index[k].shape[1] for c in complexes], dtype=torch.long)
+-            shift = torch.stack(
+-                [
+-                    torch.repeat_interleave(cell_offset[:, k], nnz),
+-                    torch.repeat_interleave(cell_offset[:, k - 1], nnz),
+-                ]
+-            ).to(device)
+-            index[k] = torch.cat([c.mu_index[k] for c in complexes], dim=1) + shift
++            index[k] = join([c.mu_index[k] for c in complexes], k, k - 1)
+             plus[k] = torch.cat([c.mu_plus[k] for c in complexes])
+             minus[k] = torch.cat([c.mu_minus[k] for c in complexes])
+-        return cls(cells.sum(0).tolist(), index, plus, minus, graph, int(graphs.sum()))
++        vertex_index = {k: join([c.vertex_support(k) for c in complexes], k, 0)
++                        for k in range(2, d + 1) if any(k in c.vertex_index for c in complexes)}
++        return cls(cells.sum(0).tolist(), index, plus, minus, graph, int(graphs.sum()), vertex_index=vertex_index)
+ 
+     # ---------------------------------------------------------------- devices
+ 
+@@ -144,7 +177,7 @@ class MuLefschetzComplex:
+         """`copies` copies of this batch, copy-major. Copy s of graph b is graph s * num_graphs + b,
+         and in every dimension its cells follow all cells of copy s - 1. Equal to
+         disjoint_union([self] * copies), but built on the device by broadcasting, without
+-        synchronisation.
++        synchronisation for already materialised blocks.
+ 
+         Per-cell features follow with h.repeat(copies, 1) and per-graph targets with
+         y.repeat(copies). Per-graph results of the copies view as (copies, num_graphs). This is
+@@ -156,14 +189,20 @@ class MuLefschetzComplex:
+             return self
+         steps = torch.arange(copies, device=self.device)
+         graph = {k: (g.unsqueeze(0) + steps.unsqueeze(1) * self.num_graphs).reshape(-1) for k, g in self.graph.items()}
++
++        def duplicate(block: Tensor, k: int, lower: int) -> Tensor:
++            shift = torch.stack([steps * self.num_cells[k], steps * self.num_cells[lower]])
++            return (block.unsqueeze(1) + shift.unsqueeze(2)).reshape(2, -1)
++
+         index, plus, minus = {}, {}, {}
+         for k in range(1, self.dim + 1):
+-            shift = torch.stack([steps * self.num_cells[k], steps * self.num_cells[k - 1]])  # (2, copies)
+-            index[k] = (self.mu_index[k].unsqueeze(1) + shift.unsqueeze(2)).reshape(2, -1)
++            index[k] = duplicate(self.mu_index[k], k, k - 1)
+             plus[k] = self.mu_plus[k].repeat(copies)
+             minus[k] = self.mu_minus[k].repeat(copies)
++        # Build support once on the original batch before expanding independent draws.
++        vertex_index = {k: duplicate(self.vertex_support(k), k, 0) for k in range(2, self.dim + 1)}
+         num_cells = [n * copies for n in self.num_cells]
+-        return type(self)(num_cells, index, plus, minus, graph, self.num_graphs * copies)
++        return type(self)(num_cells, index, plus, minus, graph, self.num_graphs * copies, vertex_index=vertex_index)
+ 
+     def to(self, device, non_blocking: bool = False) -> MuLefschetzComplex:
+         """Copy to `device`; with pinned memory and non_blocking=True the copy is asynchronous."""
+@@ -185,6 +224,7 @@ class MuLefschetzComplex:
+             each(self.mu_minus),
+             each(self.graph),
+             self.num_graphs,
++            vertex_index=each(self.vertex_index),
+         )
+ 
+     # ------------------------------------------------------------- validation
+@@ -249,6 +289,17 @@ class MuLefschetzComplex:
+             )
+         for k in range(1, d):
+             _check(self._boundary_squared_is_zero(k), f"(M3) fails: eps_{k + 1} eps_{k} != 0")
++        for k, block in self.vertex_index.items():
++            _check(2 <= k <= d, f"unexpected vertex_index dimension {k}")
++            _check(block.dtype == torch.long and block.device == self.device and block.ndim == 2
++                   and block.shape[0] == 2, f"vertex_index[{k}] must be a (2, nnz) long tensor on {self.device}")
++            cell, vertex = block
++            _check(bool(((cell >= 0) & (cell < n[k]) & (vertex >= 0) & (vertex < n[0])).all()),
++                   f"vertex_index[{k}]: cell or vertex out of range")
++            key = cell * n[0] + vertex
++            _check(bool((key[1:] > key[:-1]).all()), f"vertex_index[{k}] must be sorted, without repeats")
++            _check(bool((self.graph[k][cell] == self.graph[0][vertex]).all()),
++                   f"vertex_index[{k}]: cell and vertex belong to different graphs")
+ 
+     def _boundary_squared_is_zero(self, k: int) -> bool:
+         """(M3) for the blocks k+1 and k, in exact integer arithmetic.
+@@ -276,6 +327,22 @@ class MuLefschetzComplex:
+         return bool((sums == 0).all())
+ 
+ 
++def gather_rows(index: Tensor, rows: Tensor) -> tuple[Tensor, Tensor, Tensor]:
++    """Gather row-sorted COO entries, returning (index into rows, column, row lengths)."""
++    start = torch.searchsorted(index[0], rows)
++    lengths = torch.searchsorted(index[0], rows, right=True) - start
++    which = torch.arange(rows.numel(), device=rows.device).repeat_interleave(lengths)
++    entry = torch.arange(which.numel(), device=rows.device) + (start - (lengths.cumsum(0) - lengths))[which]
++    return which, index[1, entry], lengths
++
++
++def vertex_pairs(cell: Tensor, vertex: Tensor, num_vertices: int) -> Tensor:
++    """Canonical Boolean COO of a cell-to-vertex relation."""
++    stride = max(1, num_vertices)
++    key = torch.unique(cell * stride + vertex)
++    return torch.stack([key // stride, key % stride])
++
++
+ def coalesce_mu(
+     index: Tensor, plus: Tensor, minus: Tensor, num_cols: int
+ ) -> tuple[Tensor, Tensor, Tensor]:
+@@ -298,4 +365,4 @@ def coalesce_mu(
+ 
+ def _check(ok: bool, message: str) -> None:
+     if not ok:
+-        raise ValueError(message)
+\ No newline at end of file
++        raise ValueError(message)
+diff --git a/src/Lefschetz/Reduction.py b/src/Lefschetz/Reduction.py
+index d2c68731e9164595f4d9e104d436584d15860608..caadbb3a214ca21e8db0646e572a692763bde0ad 100644
+--- a/src/Lefschetz/Reduction.py
++++ b/src/Lefschetz/Reduction.py
+@@ -6,7 +6,7 @@ import torch
+ from torch import Tensor
+ 
+ from .MorseMatching import MorseMatching
+-from .MuLefschetzComplex import MuLefschetzComplex
++from .MuLefschetzComplex import MuLefschetzComplex, gather_rows, vertex_pairs
+ 
+ 
+ class Reduction:
+@@ -62,8 +62,8 @@ class Reduction:
+ def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -> Reduction:
+     """Reduce matching.complex along the matching.
+ 
+-    Host synchronisations: one for the new sizes, one per block for the coalesced
+-    incidences, and a few per dimension that has o-trees (their vertex sets).
++    Both the signed incidence blocks and the sparse vertex supports are carried
++    to the critical cells. Support is used only for feature routing.
+     """
+     cx, d = matching.complex, matching.dim
+     counts = matching.num_critical()
+@@ -80,12 +80,11 @@ def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -
+     index, plus, minus = {}, {}, {}
+     for k in range(1, d + 1):
+         index[k], plus[k], minus[k] = _transport(matching, new_id, counts, k)
+-    reduced = MuLefschetzComplex(counts, index, plus, minus, graph, cx.num_graphs)
+-
+     target, o_tree = _targets(matching, new_id, offset)
+-    split = {
+-        j: _split(matching, new_id, offset, j, o_tree[j], weight_dtype) for j in range(d + 1)
+-    }
++    sink = new_id[0][matching.root(1)] if d else new_id[0]
++    vertex_index = {k: _pooled_support(cx, k, new_id[k], target, offset, sink) for k in range(2, d + 1)}
++    reduced = MuLefschetzComplex(counts, index, plus, minus, graph, cx.num_graphs, vertex_index=vertex_index)
++    split = {j: _split(cx, j, o_tree[j], sink, counts[0], weight_dtype) for j in range(d + 1)}
+     return Reduction(reduced, matching, new_id, offset, target, split)
+ 
+ 
+@@ -187,36 +186,34 @@ def _scatter_where(base: Tensor, index: Tensor, values: Tensor, mask: Tensor) ->
+     return out[:n]
+ 
+ 
+-def _split(matching: MorseMatching, new_id: dict, offset: list[int], j: int, mask: Tensor, dtype):
+-    """o-tree j-cells spread over the level-1 roots of their vertices, by vertex."""
+-    cx = matching.complex
+-    device = cx.device
++def _pooled_support(cx: MuLefschetzComplex, k: int, new_id: Tensor, target: dict,
++                    offset: list[int], sink: Tensor) -> Tensor:
++    """Union the supports of a critical k-cell, its dual tree nodes and its used links.
++
++    Each vertex is pushed to its new primal root. A sink occurs once per new
++    cell, even when several old members or vertices reach it.
++    """
++    if offset[k] == offset[k + 1]:
++        return sink.new_empty((2, 0))
++    cell, vertex = cx.vertex_support(k)
++    link, link_vertex = cx.vertex_support(k - 1)
++    owner = torch.where(new_id >= 0, offset[k] + new_id, target[k])
++    dest = torch.cat([owner[cell], target[k - 1][link]])
++    vertices = torch.cat([vertex, link_vertex])
++    keep = ((dest >= offset[k]) & (dest < offset[k + 1])).nonzero().squeeze(1)
++    return vertex_pairs(dest[keep] - offset[k], sink[vertices[keep]], offset[1])
++
++
++def _split(cx: MuLefschetzComplex, j: int, mask: Tensor, sink: Tensor, num_sinks: int, dtype):
++    """Give each distinct current vertex one vote, then sum votes at coincident sinks."""
+     src = mask.nonzero().squeeze(1)
+     if src.numel() == 0:
+-        empty = torch.zeros(0, dtype=torch.long, device=device)
+-        return empty, empty, torch.zeros(0, dtype=dtype, device=device)
+-    owner, cell = src, src
+-    for i in range(j, 0, -1):  # descend to the vertices, one block at a time
+-        owner, cell = _faces(cx, i, owner, cell)
+-        key = torch.unique(owner * cx.num_cells[i - 1] + cell)
+-        owner, cell = key // cx.num_cells[i - 1], key % cx.num_cells[i - 1]
+-    sink = offset[0] + new_id[0][matching.root(1)[cell]]
+-    num_vertices = torch.zeros(cx.num_cells[j], dtype=dtype, device=device)
+-    num_vertices.index_add_(0, owner, torch.ones(owner.shape[0], dtype=dtype, device=device))
+-    share = 1.0 / num_vertices[owner]
+-    key, group = torch.unique(owner * (offset[-1] + 1) + sink, return_inverse=True)
+-    weight = torch.zeros(key.shape[0], dtype=dtype, device=device).index_add_(0, group, share)
+-    return key // (offset[-1] + 1), key % (offset[-1] + 1), weight
+-
+-
+-def _faces(cx: MuLefschetzComplex, i: int, owner: Tensor, cell: Tensor):
+-    """For pairs (owner, i-cell), all pairs (owner, face) over the faces of the cell.
+-    Rows of block i are contiguous (sorted), so faces are a gather; one synchronisation."""
+-    rows, cols = cx.mu_index[i]
+-    ptr = torch.searchsorted(rows, torch.arange(cx.num_cells[i] + 1, device=rows.device))
+-    start = ptr[cell]
+-    reps = ptr[cell + 1] - start
+-    total = int(reps.sum())
+-    which = torch.repeat_interleave(torch.arange(cell.shape[0], device=rows.device), reps, output_size=total)
+-    base = torch.repeat_interleave(start - (reps.cumsum(0) - reps), reps, output_size=total)
+-    return owner[which], cols[base + torch.arange(total, device=rows.device)]
+\ No newline at end of file
++        return src, src, src.new_empty(0, dtype=dtype)
++    owner, vertex, degree = gather_rows(cx.vertex_support(j), src)
++    if bool((degree == 0).any()):
++        raise ValueError(f"o-tree {j}-cell has no vertex support; supply its geometric incidence or vertex_index")
++    key, votes = torch.unique(owner * num_sinks + sink[vertex], return_counts=True)
++    row = key // num_sinks
++    precision = torch.float64 if dtype == torch.float64 else torch.float32
++    weight = votes.to(precision) / degree[row]
++    return src[row], key % num_sinks, weight.to(dtype)
+diff --git a/tests/test_vertex_support.py b/tests/test_vertex_support.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..99ff3e82fa5a4e85e95d4b8ae33d55357d7f7530
+--- /dev/null
++++ b/tests/test_vertex_support.py
+@@ -0,0 +1,119 @@
++"""Sparse vertex support and feature routing across successive Morse reductions."""
++
++import pytest
++import torch
++from torch import nn
++
++from Lefschetz.Datasets import ComplexStore
++from Lefschetz.FeaturePooling import FeaturePooling
++from Lefschetz.Homology import unbatch
++from Lefschetz.Lifting import simplicial_complex
++from Lefschetz.MorseMatching import MorseMatching, used_links
++from Lefschetz.MuLefschetzComplex import MuLefschetzComplex
++from Lefschetz.PairingGraph import PairingGraph
++from Lefschetz.Reduction import reduce
++
++
++def reduce_pairs(cx, pairs):
++    """Build a legal forest using (node cell ID, parent link cell ID) at each level."""
++    graphs, parents = {}, {}
++    available = None
++    for k in range(cx.dim, 0, -1):
++        graph = PairingGraph.build(cx, k, available)
++        parent = torch.full((graph.num_nodes,), -1, dtype=torch.long, device=cx.device)
++        for node, link in pairs.get(k, ()):
++            parent[node] = torch.searchsorted(graph.links, parent.new_tensor(link))
++        graphs[k], parents[k] = graph, parent
++        if k >= 2:
++            available = ~used_links(graph, parent, cx.num_cells[k - 1])
++    matching = MorseMatching(cx, graphs, parents)
++    matching.validate()
++    result = reduce(matching)
++    result.complex.validate()
++    return result
++
++
++def tetrahedron_with_no_edges(device="cpu"):
++    cx, _ = simplicial_complex([[0, 1, 2, 3]])
++    # Root the faces at 123 through edges 12, 13, 23. Root the vertices at 0.
++    first = reduce_pairs(cx.to(device), {2: [(0, 3), (1, 4), (2, 5)], 1: [(1, 0), (2, 1), (3, 2)]})
++    assert first.complex.num_cells == [1, 0, 1, 1]
++    return first.complex
++
++
++@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
++def test_second_tetrahedron_pool_routes_face_and_volume(device):
++    first = tetrahedron_with_no_edges(device)
++    second = reduce_pairs(first, {3: [(0, 0)]})
++    assert second.complex.num_cells == [1, 0, 0, 0]
++    for k in (2, 3):
++        src, dst, weight = second.routing(k)
++        assert (src.tolist(), dst.tolist(), weight.tolist()) == ([0], [0], [1.0])
++
++    pool = FeaturePooling(3, 1, layers=1).to(device)
++    with torch.no_grad():
++        for module in pool.modules():
++            if isinstance(module, nn.Linear):
++                module.weight.fill_(1)
++                if module.bias is not None:
++                    module.bias.zero_()
++    h = [torch.full((n, 1), k + 1.0, device=device, requires_grad=True) for k, n in enumerate(first.num_cells)]
++    vertex = pool(second, h)[0]
++    assert vertex.item() == 8.0  # vertex (1) + face (3) + volume (4)
++    vertex.sum().backward()
++    for k in (0, 2, 3):
++        torch.testing.assert_close(h[k].grad, torch.ones_like(h[k]))
++
++
++def test_merged_support_counts_current_vertices_before_mapping_to_sinks():
++    cx, _ = simplicial_complex([[0, 1, 2], [1, 2, 3], [4]])
++    # Join the faces across 12 and send vertex 1 to 0 along 01.
++    first = reduce_pairs(cx, {2: [(1, 2)], 1: [(1, 0)]}).complex
++    assert first.vertex_support(2).tolist() == [[0, 0, 0], [0, 1, 2]]
++    # Ground the face through the old 02 edge, and merge old vertex 3 into 0.
++    second = reduce_pairs(first, {2: [(0, 0)], 1: [(2, 1)]})
++    for k, expected in ((2, [2 / 3, 1 / 3]), (1, [0.5, 0.5])):
++        src, dst, weight = second.split[k]
++        assert src.tolist() == [0, 0] and dst.tolist() == [0, 1]
++        torch.testing.assert_close(weight, torch.tensor(expected))
++
++
++def test_merged_cell_inherits_its_absorbed_links_support():
++    # An explicitly supported intermediate complex. A shared face carries a
++    # vertex beyond the supports of the two volumes whose tree absorbs it.
++    empty = torch.empty(2, 0, dtype=torch.long)
++    index = {1: empty, 2: empty, 3: torch.tensor([[0, 1], [0, 0]])}
++    plus = {1: empty[0], 2: empty[0], 3: torch.tensor([1, 0])}
++    minus = {1: empty[0], 2: empty[0], 3: torch.tensor([0, 1])}
++    support = {2: torch.tensor([[0, 0], [0, 2]]), 3: torch.tensor([[0, 1], [0, 1]])}
++    cx = MuLefschetzComplex([3, 0, 1, 2], index, plus, minus, vertex_index=support)
++    cx.validate()
++    pooled = reduce_pairs(cx, {3: [(1, 0)]}).complex
++    assert pooled.vertex_support(3).tolist() == [[0, 0, 0], [0, 1, 2]]
++
++
++def test_batch_repeat_and_cache_preserve_support():
++    raw, _ = simplicial_complex([[0, 1, 2, 3]])
++    pooled = tetrahedron_with_no_edges()
++    features = [[None] * 4]
++    y = torch.zeros(1, 1)
++    legacy = ComplexStore.build([raw], features, y).state()
++    assert "vertex_index" not in legacy
++    stored = ComplexStore.build([pooled], features, y)
++    mixed = ComplexStore.concat([ComplexStore.from_state(legacy), ComplexStore.from_state(stored.state())])
++    batch = mixed.batch([1, 0, 1]).complex.repeat(2).to("cpu")
++    expected = MuLefschetzComplex.disjoint_union([pooled, raw, pooled] * 2)
++    batch.validate()
++    for k in range(4):
++        assert torch.equal(batch.vertex_support(k), expected.vertex_support(k))
++    for i, single in enumerate(unbatch(batch)):
++        if i % 3 != 1:
++            last = reduce_pairs(single, {3: [(0, 0)]})
++            assert last.routing(3)[2].tolist() == [1.0]
++
++
++def test_imported_complex_with_irrecoverable_geometry_reports_missing_support():
++    first = tetrahedron_with_no_edges()
++    stripped = MuLefschetzComplex(first.num_cells, first.mu_index, first.mu_plus, first.mu_minus)
++    with pytest.raises(ValueError, match="no vertex support"):
++        reduce_pairs(stripped, {3: [(0, 0)]})

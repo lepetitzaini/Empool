@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import numpy as np
 import torch
+from torch import Tensor
 
 from .MuLefschetzComplex import MuLefschetzComplex
 
@@ -29,14 +30,18 @@ def unbatch(cx: MuLefschetzComplex) -> list[MuLefschetzComplex]:
     out = []
     for g in range(cx.num_graphs):
         num_cells = [ptr[k][g + 1] - ptr[k][g] for k in range(cx.dim + 1)]
+
+        def local(block: Tensor, k: int, lower: int) -> tuple[Tensor, slice]:
+            lo, hi = torch.searchsorted(block[0], torch.tensor(ptr[k][g:g + 2])).tolist()
+            shift = block.new_tensor([[ptr[k][g]], [ptr[lower][g]]])
+            return block[:, lo:hi] - shift, slice(lo, hi)
+
         index, plus, minus = {}, {}, {}
         for k in range(1, cx.dim + 1):
-            rows = cx.mu_index[k][0]
-            lo, hi = torch.searchsorted(rows, torch.tensor([ptr[k][g], ptr[k][g + 1]])).tolist()
-            shift = torch.tensor([[ptr[k][g]], [ptr[k - 1][g]]])
-            index[k] = cx.mu_index[k][:, lo:hi] - shift
-            plus[k], minus[k] = cx.mu_plus[k][lo:hi], cx.mu_minus[k][lo:hi]
-        out.append(MuLefschetzComplex(num_cells, index, plus, minus))
+            index[k], entries = local(cx.mu_index[k], k, k - 1)
+            plus[k], minus[k] = cx.mu_plus[k][entries], cx.mu_minus[k][entries]
+        vertex_index = {k: local(block, k, 0)[0] for k, block in cx.vertex_index.items()}
+        out.append(MuLefschetzComplex(num_cells, index, plus, minus, vertex_index=vertex_index))
     return out
 
 
