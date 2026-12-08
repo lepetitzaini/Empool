@@ -6,6 +6,13 @@ empool.egg-info/
 
 __pycache__/
 
+/.pytest_cache/
+/.coverage
+/.coverage.*
+/test-results/
+/build/
+/dist/
+
 data/
 
 runs/

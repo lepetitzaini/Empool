@@ -12,6 +12,9 @@ from Lefschetz.PairingGraph import PairingGraph
 from Lefschetz.Reduction import reduce
 
 
+pytestmark = pytest.mark.integration
+
+
 def reduce_tree(cx, level, root, links, rule):
     """Choose one tree by MAP and leave every other node critical."""
     def scores(k, graph):

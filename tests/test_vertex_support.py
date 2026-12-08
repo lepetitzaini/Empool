@@ -14,6 +14,9 @@ from Lefschetz.PairingGraph import PairingGraph
 from Lefschetz.Reduction import reduce
 
 
+pytestmark = pytest.mark.integration
+
+
 def reduce_pairs(cx, pairs):
     """Build a legal forest using (node cell ID, parent link cell ID) at each level."""
     graphs, parents = {}, {}

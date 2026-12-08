@@ -1,0 +1,69 @@
+name: Empool tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: empool-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: CPU / Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/tests.yml
+
+      - name: Build and install the wheel with CPU PyTorch
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1
+          python -m pip wheel --no-deps --wheel-dir dist .
+          wheel=(dist/*.whl)
+          python -m pip install "${wheel[0]}[test]"
+          python -m pip check
+
+      - name: Run tests against the installed package
+        run: |
+          mkdir -p test-results
+          python -m pytest -ra --junitxml=test-results/junit.xml --cov=Lefschetz --cov-branch --cov-report=term-missing:skip-covered --cov-report=xml:test-results/coverage.xml
+
+      - name: Save test and branch coverage reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-reports-py${{ matrix.python }}
+          path: test-results/*.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Save the tested wheel
+        if: ${{ success() && matrix.python == '3.12' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: empool-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 14
