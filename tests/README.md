@@ -21,13 +21,9 @@ The sampler tests also compare analytic gradients with differentiation of the en
 
 ### Known failures
 
-Three strict expected failures in `test_training_pipeline.py` track open implementation issues.
+One strict expected failure in `test_training_pipeline.py` tracks checkpoint reuse when changing estimators.
 
-- Value-gated T3 training omits the score-function contribution to the scorer gradient.
-- The frozen-score ratio penalty requests expected root counts that the sampler did not compute.
-- Changing the estimator while reusing a seed can resume an incompatible checkpoint.
-
-Run `python -m pytest -m xfail --runxfail -q` to see these failures directly. A repaired test becomes an unexpected pass and fails CI until its marker is removed.
+Run `python -m pytest -m xfail --runxfail -q` to reproduce it. A repaired test becomes an unexpected pass and fails CI until its marker is removed.
 
 ### Continuous integration
 

@@ -5,17 +5,17 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from traceback import extract_tb
 
 import pytest
 import torch
 import yaml
 
-from Lefschetz.Datasets import load, loader
+from Lefschetz.Datasets import Batch, DatasetInfo, load, loader
 from Lefschetz.Homology import homology_z, unbatch
+from Lefschetz.Lifting import graph_complex
 from Lefschetz.Model import TrainabilityCheck
-from Lefschetz.RLOO import rloo_loss
-from Lefschetz.Training import Config, Stats, build_model, fit, per_graph_loss, train_step
+from Lefschetz.MuLefschetzComplex import MuLefschetzComplex
+from Lefschetz.Training import Config, Stats, build_model, fit, per_graph_loss, regularised, train_step
 
 CLI = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
 
@@ -121,47 +121,92 @@ class KnownTrainingDefect(AssertionError):
 
 
 @pytest.mark.integration
-@pytest.mark.xfail(raises=KnownTrainingDefect, reason="T3 trainer omits the score-function term")
-def test_value_gate_trainer_includes_both_gradient_terms(training_case):
+@pytest.mark.parametrize("pools,entropy,ratio", [(1, 0.0, 0.0), (2, 0.1, 0.3)])
+def test_value_gate_trainer_includes_both_gradient_terms(training_case, pools, entropy, ratio):
     cfg, data = training_case
-    cfg = cfg.replace(estimator="value")
+    cfg = cfg.replace(estimator="value", pools=pools, entropy_weight=entropy, ratio_weight=ratio)
     torch.manual_seed(700)
     model = build_model(cfg, data.info).train()
     batch = data.store.batch([0, 5, 2])
-    params = list(model.pools[0].scorer.parameters())
+    params = [p for layer in model.pools for p in layer.scorer.parameters()]
 
     def gradient(loss, retain=False):
         grads = torch.autograd.grad(loss, params, allow_unused=True, retain_graph=retain)
         return torch.cat([(torch.zeros_like(p) if g is None else g).flatten() for p, g in zip(params, grads)])
 
     torch.manual_seed(441)
-    actual = gradient(train_step(model, batch, cfg, data.info, Stats()))
+    stats = Stats()
+    actual = gradient(train_step(model, batch, cfg, data.info, stats))
     torch.manual_seed(441)
     out = model(batch.complex, batch.x, copies=cfg.copies)
     losses = per_graph_loss(out.prediction, batch.y.repeat(cfg.copies, 1), data.info.loss)
-    pathwise = gradient(losses.mean(), retain=True)
-    correct = gradient(rloo_loss(losses, out.samples, cfg.copies).surrogate)
+    cost = regularised(losses, out.samples, cfg).reshape(cfg.copies, len(batch))
+    pathwise = gradient(cost.mean(), retain=True)
+    # Each copy uses its own graph's other draws as its baseline.
+    values = cost.detach()
+    baseline = (values.sum(0) - values) / (cfg.copies - 1)
+    log_prob = torch.stack([s.log_prob for s in out.samples]).sum(0).reshape_as(cost)
+    correct = gradient((cost + (values - baseline) * log_prob).mean())
     assert not torch.allclose(pathwise, correct)  # the fixture must distinguish the two estimators
-    if torch.allclose(actual, pathwise):
-        raise KnownTrainingDefect("the trainer returned only the pathwise scorer gradient")
+    assert stats.mean()["objective"] == pytest.approx(cost.mean().item())
     torch.testing.assert_close(actual, correct)
 
 
 @pytest.mark.integration
-@pytest.mark.xfail(raises=KnownTrainingDefect, reason="frozen-score ratio penalty lacks root statistics")
-def test_frozen_ratio_penalty_has_its_expected_root_counts(training_case):
+@pytest.mark.parametrize("estimator", ["rloo", "value"])
+def test_learned_score_function_needs_two_copies(training_case, estimator):
     cfg, data = training_case
-    cfg = cfg.replace(learn_scores=False, ratio_weight=1.0, ratio_target=0.0)
-    torch.manual_seed(814)
+    cfg = cfg.replace(estimator=estimator, copies=1)
+    with pytest.raises(ValueError, match="copies = 1 is too small"):
+        train_step(build_model(cfg, data.info), data.store.batch([0, 5]), cfg, data.info, Stats())
+
+
+@pytest.mark.integration
+def test_magic_trainer_uses_one_draw_and_only_the_gate_gradient(training_case):
+    cfg, data = training_case
+    cfg = cfg.replace(estimator="magic", copies=8, eval_copies=4)
+    torch.manual_seed(711)
     model = build_model(cfg, data.info)
+    batch = data.store.batch([0, 5, 2])
+    params = list(model.pools[0].scorer.parameters())
     stats = Stats()
-    try:
-        loss = train_step(model, data.store.batch([0, 5]), cfg, data.info, stats)
-    except AttributeError as exc:
-        if exc.name == "to" and exc.obj is None and extract_tb(exc.__traceback__)[-1].name == "regularised":
-            raise KnownTrainingDefect("expected_roots missing on the frozen draw") from exc
-        raise
-    assert torch.isfinite(loss) and stats.mean()["objective"] > stats.mean()["loss"]
+    torch.manual_seed(61)
+    surrogate = train_step(model, batch, cfg, data.info, stats)
+    torch.manual_seed(61)
+    single = model(batch.complex, batch.x, copies=1)
+    reference = per_graph_loss(single.prediction, batch.y, data.info.loss).mean()
+    assert stats.mean()["copies"] == 1
+    torch.testing.assert_close(surrogate, reference)
+    torch.testing.assert_close(torch.autograd.grad(surrogate, params), torch.autograd.grad(reference, params))
+    with torch.no_grad():
+        out = model.eval()(batch.complex, batch.x, copies=cfg.eval_copies, mode="sample")
+    assert len(out.prediction) == cfg.eval_copies * len(batch)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("entropy,ratio", [(0.0, 0.0), (0.0, 0.7), (0.3, 0.0), (0.3, 0.7)])
+def test_frozen_forest_regularizers_against_exact_forests(entropy, ratio):
+    # The single edge has three equally likely forests with 2, 1 and 1 roots.
+    # The isolated vertex has one forest and one root.
+    cx = MuLefschetzComplex.disjoint_union([graph_complex(2, [(0, 1)]), graph_complex(1, [])])
+    info = DatasetInfo("edge and point", 1, [0, 0], 1, "regression", "mse", "mae", False)
+    batch = Batch(cx, [None, None], torch.tensor([[1.], [-1.]]), torch.arange(2))
+    cfg = Config(channels=8, pools=1, learn_scores=False, entropy_weight=entropy,
+                 ratio_weight=ratio, ratio_target=0.25)
+    torch.manual_seed(814)
+    model = build_model(cfg, info)
+    stats = Stats()
+    samples = []
+    with model.register_forward_hook(lambda module, args, output: samples.extend(output.samples)):
+        loss = train_step(model, batch, cfg, info, stats)
+    sample, = samples
+    assert (sample.log_prob is not None) == bool(entropy or ratio)
+    mean_ratio = ((2 / 3 - cfg.ratio_target) ** 2 + (1 - cfg.ratio_target) ** 2) / 2
+    expected = stats.mean()["loss"] - entropy * math.log(3) / 2 + ratio * mean_ratio
+    assert loss.item() == pytest.approx(expected, rel=1e-5, abs=1e-6)
+    assert stats.mean()["objective"] == pytest.approx(expected, rel=1e-5, abs=1e-6)
+    loss.backward()
+    assert all(p.grad is None for p in model.pools[0].scorer.parameters())
 
 
 @pytest.mark.integration

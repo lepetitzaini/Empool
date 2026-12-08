@@ -3,9 +3,9 @@
     from Lefschetz.Training import Config, fit
     summary = fit(Config(dataset="zinc", seed=0, device="cuda"))
 
-Estimators: "rloo" (T1, the default: REINFORCE with the leave-one-out baseline over `copies` draws
-per complex, unbiased), "magic" (T2) and "value" (T3) gates, as ablations. Evaluation takes the MAP
-matching (eval_mode="map") or averages eval_copies samples (eval_mode="sample").
+T1 ("rloo") and T3 ("value") differentiate the sampled forest law with leave-one-out REINFORCE.
+T3 also differentiates the loss through the value gates. T2 ("magic") uses one draw and the gate gradient alone.
+Evaluation takes the MAP matching (eval_mode="map") or averages eval_copies samples (eval_mode="sample").
 
 Unbiasedness of T1 needs each graph's loss to depend on its own draws only: the model has no batch
 statistics after pooling, the advantages are not normalised, and the regularisers are folded into
@@ -75,7 +75,7 @@ class Config:
     learn_scores: bool = True
     # estimator (notes, Section 2.6)
     estimator: str = "rloo"                 # rloo (T1) | magic (T2) | value (T3)
-    copies: int = 4                         # S, draws per complex: rloo needs >= 2; magic / value average them
+    copies: int = 4                         # T1/T3 training draws (>= 2 with RLOO). T2 always uses one.
     entropy_weight: float = 0.0
     ratio_weight: float = 0.0
     ratio_target: float = 0.5
@@ -213,7 +213,7 @@ def metrics(score: np.ndarray, y: np.ndarray, info: DatasetInfo) -> dict[str, fl
 
 def regularised(loss: Tensor, samples: Sequence[MatchingSample], cfg: Config) -> Tensor:
     """loss - entropy_weight * H + ratio_weight * ratio terms, per graph, differentiated pathwise.
-    For the gate estimators (T2, T3); rloo_loss builds the same objective for T1."""
+    Used for pathwise-only training. RLOO includes this same cost in its leave-one-out advantages."""
     J = loss
     if cfg.entropy_weight and samples:
         J = J - cfg.entropy_weight * torch.stack([s.entropy for s in samples]).sum(0).to(loss.dtype)
@@ -245,11 +245,12 @@ class Stats:
 def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, stats: Stats) -> Tensor:
     """The tensor to backpropagate for one batch (already on the device); logs into stats."""
     cx, B = batch.complex, batch.complex.num_graphs
-    rloo = cfg.estimator == "rloo" and model.needs_rloo  # False without pooling or with frozen scores
-    copies = cfg.copies if rloo or cfg.estimator != "rloo" else 1
+    rloo = model.needs_rloo
+    copies = model.training_copies(cfg.copies)
     if copies < (2 if rloo else 1):
         raise ValueError(f"copies = {copies} is too small for estimator {cfg.estimator!r}")
-    out = model(cx, batch.x, copies=copies)
+    require_probabilities = rloo or bool(cfg.entropy_weight or cfg.ratio_weight)
+    out = model(cx, batch.x, copies=copies, require_probabilities=require_probabilities)
     y = batch.y if copies == 1 else batch.y.repeat(copies, 1)
     loss = per_graph_loss(out.prediction, y, info.loss)
     if rloo:
@@ -262,6 +263,7 @@ def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, s
         surrogate = J.mean()
         stats.add("objective", J.detach().mean(), B)
     stats.add("loss", loss.detach().mean(), B)
+    stats.add("copies", copies, B)
     for i, sizes in enumerate(out.sizes):  # fraction of cells kept by each pooling layer, per dimension
         for k, n in enumerate(sizes):
             stats.add(f"kept{i + 1}_{k}", n / max(1, cx.num_cells[k] * copies), B)

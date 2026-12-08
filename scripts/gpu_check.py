@@ -87,7 +87,7 @@ def main(argv: list[str]) -> None:
     # 4. time and memory
     print(f"{'sampler':>8s} {'S':>3s} {'ms / step':>10s} {'peak GiB':>9s}")
     for dtype in ("float64", "float32"):
-        for copies in (4, 8):
+        for copies in sorted({model.training_copies(s) for s in (4, 8)}):
             run = cfg.replace(copies=copies, sampler_dtype=dtype)
             for p in model.pools:
                 p.sampler.dtype = getattr(torch, dtype)

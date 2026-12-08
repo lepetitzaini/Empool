@@ -190,8 +190,17 @@ class EmpoolNet(nn.Module):
 
     @property
     def needs_rloo(self) -> bool:
-        """True when some pooling layer has learned scores and no gates: train it with rloo_loss and copies >= 2."""
-        return any(p.learn_scores and p.gate == "none" for p in self.pools)
+        """Learned T1 and T3 forests require a score-function term in training."""
+        return any(p.learn_scores and p.gate in ("none", "value") for p in self.pools)
+
+    def training_copies(self, requested: int) -> int:
+        """T2, frozen ungated forests and models without pooling use one training draw.
+
+        Value gates can also average several draws when their scorer is frozen.
+        """
+        if self.needs_rloo or any(pool.gate == "value" for pool in self.pools):
+            return requested
+        return 1
 
     def forward(
         self,
@@ -200,8 +209,14 @@ class EmpoolNet(nn.Module):
         copies: int = 1,
         mode: Optional[Mode] = None,
         generator: Optional[torch.Generator] = None,
+        *,
+        require_probabilities: bool = False,
     ) -> Output:
-        """x[k]: the input of the k-cells (see CellEmbedding). Returns an Output, copy-major."""
+        """Return copy-major predictions and per-layer samples for the k-cell inputs x[k].
+
+        require_probabilities requests forest statistics even for a frozen scorer.
+        By default each layer computes the statistics its estimator or gates need.
+        """
         if copies < 1:
             raise ValueError("copies must be at least 1")
         if cx.dim != self.dim:
@@ -213,8 +228,9 @@ class EmpoolNet(nn.Module):
             h = [t.repeat(copies, 1) for t in h]
             reads = [r.repeat(copies, 1) for r in reads]
         samples, sizes = [], []
+        probabilities = True if require_probabilities else None
         for pool, block in zip(self.pools, self.blocks):
-            cx, h, sample = pool(cx, h, mode, generator=generator)
+            cx, h, sample = pool(cx, h, mode, probabilities=probabilities, generator=generator)
             h = block(cx, h)
             samples.append(sample)
             sizes.append(list(cx.num_cells))

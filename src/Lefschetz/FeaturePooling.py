@@ -43,7 +43,7 @@ class FeaturePooling(nn.Module):
     - "none":  eta = 1. Train the scores with REINFORCE (T1).
     - "magic": eta = exp(log q - stopgrad(log q)). It is 1 in the forward pass, with gradient
       d log q (T2). Do not combine with REINFORCE.
-    - "value": eta = q, as in gPool (T3). Old cells then send q instead of 1.
+    - "value": eta = q (T3). Training differentiates these gates and applies RLOO to learned forests.
 
     Args:
         dim: top dimension d of the complexes.
