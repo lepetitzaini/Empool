@@ -94,11 +94,14 @@ def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -
 def _transport(matching: MorseMatching, new_id: dict, counts: list[int], k: int):
     """Block k of the reduced complex (notes, Section 2.4).
 
-    k = 1: critical edges keep their row; each vertex column becomes its level-1 root.
-    k >= 2: each row moves to the root of its tree at level k, swapping mu+ and mu-
-    where the orientation flips; o-tree cells and cells matched at level k + 1 are
-    dropped; only critical columns are kept (a link inside a tree would otherwise
-    show up as a phantom (1, 1) incidence).
+    At level 1, critical edges keep their row and each vertex column moves to its
+    root. At higher levels, rows move to their critical roots and only critical
+    columns survive. Both cases swap mu+ and mu- when the basis sign flips.
+
+    With the eps pairing rule we still sum these two counts as features, even
+    when their difference is zero. Their difference gives the integer Morse
+    boundary. Interpreting the counts as geometric gradient-path counts
+    requires geometric unit pivots.
     """
     cx = matching.complex
     rows, cols = cx.mu_index[k]
@@ -106,12 +109,13 @@ def _transport(matching: MorseMatching, new_id: dict, counts: list[int], k: int)
     if k == 1:
         r = new_id[1][rows]
         c = new_id[0][matching.root(1)[cols]]
+        flip = matching.flip(1)[cols]
     else:
         root = matching.root(k)[rows]
         r = torch.where(root >= 0, new_id[k][root.clamp(min=0)], -1)
         c = new_id[k - 1][cols]
         flip = matching.flip(k)[rows]
-        plus, minus = torch.where(flip, minus, plus), torch.where(flip, plus, minus)
+    plus, minus = torch.where(flip, minus, plus), torch.where(flip, plus, minus)
     return _coalesce_kept(r, c, plus, minus, (r >= 0) & (c >= 0), counts[k], counts[k - 1])
 
 

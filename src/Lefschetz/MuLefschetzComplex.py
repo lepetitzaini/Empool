@@ -11,6 +11,10 @@ from torch import Tensor
 class MuLefschetzComplex:
     """A Lefschetz complex over Z2 with signed multiplicity mu = (mu+, mu-), or a batch of them.
 
+    Raw incidence counts may use either basis sign for each cell, including a
+    vertex. Reversing a cell swaps the two counts on every incidence with it,
+    both as a face and as a coface.
+
     Cells are numbered within their dimension: the k-cells are 0, ..., num_cells[k] - 1.
     For each k = 1..d, mu_index[k] is a (2, nnz) tensor listing the pairs (tau, sigma)
     of a k-cell tau and a (k-1)-cell sigma with |mu|(tau, sigma) > 0, sorted by

@@ -25,9 +25,9 @@ class PairingGraph:
       two distinct endpoints, each with |mu| = 1. Loops are not links, and there
       are no ground links.
 
-    A k-cell is available unless it was matched at level k + 1. Every rooted
-    spanning forest of the pairing graphs, taken top-down, is a mu-acyclic
-    matching (Forest lemma).
+    A k-cell is available unless it was matched at level k + 1. With the default
+    mu rule, rooted spanning forests taken top-down give a mu-acyclic matching
+    (Forest lemma). The eps rule tests eligibility on the integer boundary.
 
     Attributes
     ----------
@@ -91,6 +91,8 @@ class PairingGraph:
                    k + 1; None if all are available.
         rule:      'mu' (ours) counts incidences by |mu|. 'eps' (ablation) ignores
                    incidences with eps = 0 and counts the others by |eps|.
+                   This choice affects matching eligibility. Message passing
+                   still uses both |mu| and |eps| on the stored incidences.
 
         Cost: O(nnz of block k), and one host synchronisation (the number of links).
         """
