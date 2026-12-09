@@ -52,6 +52,8 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Settings that must agree before reusing a checkpoint."""
     operational = {"out", "name", "resume", "epochs", "time_limit", "num_workers", "check_steps", "device",
                    "log_t1_entropy"}
+    if settings.get("block_layout", "auto") == "auto":
+        operational.add("block_layout")  # preserve run IDs of existing configs
     return {k: v for k, v in settings.items() if k not in operational}
 
 
@@ -120,8 +122,11 @@ class Config:
     pooling: bool = True                    # False skips reduction but keeps the stages
     score_mode: str = "coupled"             # coupled | independent
     log_t1_entropy: bool = False            # exact diagnostic for ungated, unregularised T1
+    block_layout: str = "auto"              # auto | component | graph
 
     def __post_init__(self) -> None:
+        if self.block_layout not in ("auto", "graph", "component"):
+            raise ValueError(f"unknown block_layout {self.block_layout!r}")
         if self.eval_mode not in ("map", "sample"):
             raise ValueError(f"unknown eval_mode {self.eval_mode!r}")
         if self.eval_copies < 1:
@@ -171,7 +176,7 @@ def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
         dropout=cfg.dropout, max_multiplicity=cfg.max_multiplicity, gate="none" if cfg.estimator == "rloo" else cfg.estimator,
         gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
         pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,
-        pooling=cfg.pooling, score_mode=cfg.score_mode,
+        pooling=cfg.pooling, score_mode=cfg.score_mode, block_layout=cfg.block_layout,
     )
 
 

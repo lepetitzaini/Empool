@@ -53,8 +53,8 @@ class MatchingSampler:
     which costs at most twice the better of the two choices made in hindsight.
     MAP: maximum spanning tree of Gamma_k plus a super-root (Boruvka), oriented towards the
     super-root.
-    Full probabilities use K = M^-1, one dense block per graph. Graphs are bucketed by size
-    class. The log determinant comes from Cholesky, and marginals and routing use entries of K.
+    Full probabilities use K = M^-1. Independent interior-link components can be
+    factored in dense batches grouped by size. The log determinant comes from Cholesky, and marginals and routing use entries of K.
     Ungated RLOO can request just the score term. Later conditional levels save Cholesky
     factors for the log determinant's backward.
 
@@ -78,9 +78,12 @@ class MatchingSampler:
               one (0: after one round; None: never). Speed only; exact either way.
         fallback_max_nodes: stragglers larger than this keep popping (dense blocks grow as n^2).
         max_rounds: safety limit for cycle popping.
+        block_layout: "component" splits all disconnected pairing graphs, "graph" uses
+            graph blocks. "auto" checks intermediate ranks and batches whose largest
+            active graph has at least 64 nodes. Singleton blocks use scalar arithmetic.
     """
 
-    __slots__ = ("gap", "span", "rule", "dtype", "check_every", "fallback", "fallback_max_nodes", "max_rounds")
+    __slots__ = ("gap", "span", "rule", "dtype", "check_every", "fallback", "fallback_max_nodes", "max_rounds", "block_layout")
 
     def __init__(
         self,
@@ -92,7 +95,11 @@ class MatchingSampler:
         fallback: float | None = 0.85,
         fallback_max_nodes: int = 256,
         max_rounds: int = 100_000,
+        block_layout: Literal["auto", "component", "graph"] = "auto",
     ) -> None:
+        if block_layout not in ("auto", "component", "graph"):
+            raise ValueError(f"unknown block_layout {block_layout!r}")
+        self.block_layout = block_layout
         self.gap = gap
         self.span = span
         self.rule = rule
@@ -104,7 +111,7 @@ class MatchingSampler:
 
     def __repr__(self) -> str:
         return (f"MatchingSampler(gap={self.gap}, span={self.span}, rule={self.rule!r}, dtype={self.dtype}, "
-                f"check_every={self.check_every}, fallback={self.fallback})")
+                f"check_every={self.check_every}, fallback={self.fallback}, block_layout={self.block_layout!r})")
 
     def repeat_top(self, cx: MuLefschetzComplex, scores: Callable[[int, PairingGraph], tuple[Tensor, Tensor]],
                    copies: int) -> _RepeatedTop:
@@ -233,10 +240,13 @@ class MatchingSampler:
         opt_target = torch.cat([nodes, e1, e0])
         opt_link = torch.cat([torch.full((N,), -1, dtype=torch.long, device=device), links, links])
         logw = torch.cat([draw_a, draw_b, torch.where(inter, draw_b, float("-inf"))])
+        split = self.block_layout == "component" or (
+            self.block_layout == "auto" and (1 < g.level < cx.dim or n_max >= 64)
+        )
         if mode == "sample":
             opt_node = torch.cat([nodes, e0, torch.where(inter, e1, N)])  # N: a dump slot (ground links have one end)
             choice, rounds = self._sample(opt_node, logw.detach(), opt_target, draw_a.detach(), draw_b.detach(), e0, e1, inter,
-                                          node_graph, host, host + host_links, N, n_max, generator)
+                                          node_graph, host, host + host_links, N, n_max, generator, split)
         else:
             choice, rounds = self._map(draw_a.detach(), draw_b.detach(), e0, e1, N, L, n_max), 0
         root = _follow(opt_target[choice], N, n_max)
@@ -256,17 +266,17 @@ class MatchingSampler:
             if probabilities == "rloo":
                 return level
 
-        blocks = _Blocks(count[:batch], host[:batch], base_graph)
+        blocks = _Blocks.for_links(count[:batch], host[:batch], base_graph, x, y, split)
         if omit_normalizer:  # the shared matrix is only needed for a detached diagnostic
             a, b = a.detach(), b.detach()
         wa, wb = a.exp(), b.exp()
         M = blocks.matrix(wa, wb, x, y, interior)
         if probabilities == "rloo":
-            logdet = _LogDet.apply(M, blocks.buckets, batch)
+            logdet = _LogDet.apply(M, blocks.graph_buckets, batch)
             level.log_prob = (selected - logdet).to(out)
             return level
 
-        K, logdet = _Kernel.apply(M, blocks.buckets, batch)
+        K, logdet = _Kernel.apply(M, blocks.graph_buckets, batch)
         if not omit_normalizer:
             level.log_prob = (selected - _repeat(logdet, S)).to(out)
         with torch.set_grad_enabled(torch.is_grad_enabled() and not score_only):
@@ -331,7 +341,7 @@ class MatchingSampler:
         return a, b
 
     def _sample(self, opt_node, logw, opt_target, a, b, e0, e1, inter, node_graph, host, host_edges, N: int,
-                n_max: int, generator):
+                n_max: int, generator, split):
         """Exact sample of every graph's forest: parallel cycle popping, then the chain rule for stragglers.
 
         A node lies on a cycle iff it is in the image of step^(2^s) for 2^s > n_max and is not a
@@ -373,7 +383,7 @@ class MatchingSampler:
             n_max = int(host[busy].max())
             due = None if self.fallback is None else math.ceil(self.fallback * int(host_edges[busy].max()))
             if due is not None and rounds >= due and n_max <= self.fallback_max_nodes:
-                nodes_s, options = self._chain_rule(a, b, e0, e1, inter, node_graph, host, busy, N, generator)
+                nodes_s, options = self._chain_rule(a, b, e0, e1, inter, node_graph, host, busy, N, generator, split)
                 choice[nodes_s] = options
                 return choice, rounds
             # shrink to the graphs still popping
@@ -393,7 +403,7 @@ class MatchingSampler:
             if due is not None and rounds < due:
                 period = min(period, due - rounds)  # check exactly when the switch is due
 
-    def _chain_rule(self, a, b, e0, e1, inter, node_graph, host, busy, N: int, generator):
+    def _chain_rule(self, a, b, e0, e1, inter, node_graph, host, busy, N: int, generator, split):
         """Exact forests of the `busy` graphs, drawn edge by edge.
 
         A rooted spanning forest is a spanning tree of Gamma_k plus a super-root (root edges
@@ -418,13 +428,19 @@ class MatchingSampler:
         graph_s = (torch.cumsum(busy_dev.long(), 0) - 1)[node_graph[nodes_s]]
         host_s = host[busy]
         count_s = host_s.to(device)
-        blocks = _Blocks(count_s, host_s, graph_s)
+        end_s = torch.where(inter_s, f1, f0)
+        blocks = _Blocks.for_links(count_s, host_s, graph_s, f0, end_s, split)
         a_s, b_s = a[nodes_s], b[links_s]
-        M = blocks.matrix(a_s.exp(), b_s.exp(), f0, torch.where(inter_s, f1, f0), inter_s)
+        M = blocks.matrix(a_s.exp(), b_s.exp(), f0, end_s, inter_s)
         K = torch.zeros_like(M)
         for s, n, m0, _, _, _ in blocks.buckets:
-            chol, _ = torch.linalg.cholesky_ex(M[m0:m0 + n * s * s].view(n, s, s))
-            torch.cholesky_inverse(chol, out=K[m0:m0 + n * s * s].view(n, s, s))
+            matrix = M[m0:m0 + n * s * s].view(n, s, s)
+            inverse = K[m0:m0 + n * s * s].view_as(matrix)
+            if s == 1:
+                torch.reciprocal(matrix, out=inverse)
+            else:
+                chol, _ = torch.linalg.cholesky_ex(matrix)
+                torch.cholesky_inverse(chol, out=inverse)
         # edges: root edges (x, super-root) first, then links; position of each edge within its graph
         E = Ns + Ls
         u = torch.cat([torch.arange(Ns, device=device), f0])
@@ -432,20 +448,24 @@ class MatchingSampler:
         weight = torch.cat([a_s, b_s]).exp()
         lu = blocks.local[u]
         lv = torch.where(v < Ns, blocks.local[v.clamp(max=max(Ns - 1, 0))], -1)
-        link_graph = graph_s[f0]
-        link_count = torch.bincount(link_graph, minlength=host_s.shape[0])
-        rank = torch.cat([blocks.local, count_s[link_graph] + torch.arange(Ls, device=device)
-                          - (torch.cumsum(link_count, 0) - link_count)[link_graph]])
-        edge_graph = torch.cat([graph_s, link_graph])
-        per_graph = (count_s + link_count).cpu()  # host synchronisation
+        # Generate uniforms in the original per-graph edge order so changing the
+        # matrix layout preserves the random stream. Conditioning within each
+        # independent component follows the same root-then-link order.
+        uniforms = _chain_uniforms(graph_s, graph_s[f0], count_s, host_s, weight, generator) if blocks.split else None
+        link_block = blocks.group[f0]
+        link_count = torch.bincount(link_block, minlength=blocks.count.numel())
+        link_rank = _local_ranks(link_block, link_count, ordered=not blocks.split)
+        rank = torch.cat([blocks.local, blocks.count[link_block] + link_rank])
+        edge_block = torch.cat([blocks.group, link_block])
+        block_edges = (blocks.count + link_count).cpu()
         chosen = torch.zeros(E + 1, dtype=torch.bool, device=device)
         for s, n, m0, _, members, _ in blocks.buckets:
-            e_max = int(per_graph[members.cpu()].max())
-            slot = torch.full((host_s.shape[0],), -1, dtype=torch.long, device=device)
+            e_max = int(block_edges[members.cpu()].max())
+            slot = torch.full((blocks.count.numel(),), -1, dtype=torch.long, device=device)
             slot[members] = torch.arange(n, device=device)
-            mine = slot[edge_graph] >= 0
+            mine = slot[edge_block] >= 0
             table = torch.full((n * e_max + 1,), -1, dtype=torch.long, device=device)
-            table[torch.where(mine, slot[edge_graph] * e_max + rank, n * e_max)] = torch.arange(E, device=device)
+            table[torch.where(mine, slot[edge_block] * e_max + rank, n * e_max)] = torch.arange(E, device=device)
             table = table[:-1].view(n, e_max)
             real = table >= 0
             e = table.clamp(min=0)
@@ -458,7 +478,10 @@ class MatchingSampler:
             Kp[:, :s, :s] = K[m0:m0 + n * s * s].view(n, s, s)
             rows = torch.arange(n, device=device)
             kept_all = torch.empty(e_max, n, dtype=torch.bool, device=device)
-            noise = torch.rand(e_max, n, dtype=dtype, device=device, generator=generator)
+            if uniforms is None:
+                noise = torch.rand(e_max, n, dtype=dtype, device=device, generator=generator)
+            else:
+                noise = uniforms[e].T
             for t in range(e_max):
                 iu, iv, w = U[t], V[t], W[t]
                 kb = Kp[rows, :, iu] - Kp[rows, :, iv]
@@ -615,23 +638,87 @@ class MatchingSample:
                 f"critical={self.matching.num_critical()}, rounds={rounds})")
 
 
-class _Blocks:
-    """Dense per-graph blocks of one level, grouped by size class and stored flat.
+def _size_classes(host: Tensor) -> Tensor:
+    return torch.where(host > 0, torch.ceil(torch.log2(host.clamp(min=1).double())).long(), -1)
 
-    A graph with n nodes has class ceil(log2 n). Its class holds all graphs with node counts in
-    (2^(c-1), 2^c], padded to the class's largest count s. The graph owns an s x s row-major
+
+def _local_ranks(group: Tensor, count: Tensor, *, ordered: bool) -> Tensor:
+    """Stable zero-based position within a group, in the input ordering."""
+    pos = torch.arange(group.numel(), device=group.device)
+    if not ordered:
+        order = torch.argsort(group, stable=True)
+        pos = torch.empty_like(pos).scatter_(0, order, pos)
+    return pos - (count.cumsum(0) - count)[group]
+
+
+def _chain_uniforms(nodes: Tensor, links: Tensor, count: Tensor, host: Tensor, weight: Tensor, generator) -> Tensor:
+    """Assign each edge the draw it would receive in the per-graph padded noise tables."""
+    link_count = torch.bincount(links, minlength=count.numel())
+    edge_count = (count + link_count).cpu()
+    group = torch.cat([nodes, links])
+    rank = torch.cat([_local_ranks(nodes, count, ordered=True),
+                      count[links] + _local_ranks(links, link_count, ordered=True)])
+    keys = torch.empty_like(weight)
+    classes = _size_classes(host)
+    for c in torch.unique(classes).tolist():
+        members = (classes == c).nonzero().flatten()
+        slot = torch.full_like(count, -1)
+        slot[members.to(count.device)] = torch.arange(members.numel(), device=count.device)
+        col = slot[group]
+        mine = col >= 0
+        noise = torch.rand(int(edge_count[members].max()), members.numel(), dtype=weight.dtype,
+                           device=weight.device, generator=generator)
+        keys[mine] = noise[rank[mine], col[mine]]
+    return keys
+
+
+def _component_labels(n: int, x: Tensor, y: Tensor, n_max: int) -> Tensor:
+    """Hook larger roots to smaller adjacent roots and compress the resulting forest.
+
+    Ground options have y == x here. They cannot join two components.
+    """
+    roots = torch.arange(n, device=x.device)
+    while x.numel():
+        u, v = roots[x], roots[y]
+        hooked = roots.scatter_reduce(0, torch.maximum(u, v), torch.minimum(u, v), "amin")
+        if torch.equal(hooked, roots):
+            break
+        for _ in range(n_max.bit_length()):
+            hooked = hooked[hooked]
+        roots = hooked
+    return roots
+
+
+class _Blocks:
+    """Dense graph or component blocks of one level, grouped by size class and stored flat.
+
+    A block with n nodes has class ceil(log2 n). Blocks in the same class are padded
+    to its largest count s. Each owns an s x s row-major
     block at its matrix offset and s slots at its vector offset. Rows past n are identity.
     """
 
-    __slots__ = ("buckets", "numel", "vec_numel", "local", "row", "diag", "vpos")
+    __slots__ = ("buckets", "graph_buckets", "numel", "vec_numel", "local", "row", "diag", "vpos",
+                 "group", "count", "split")
 
-    def __init__(self, count: Tensor, host: Tensor, node_graph: Tensor) -> None:
+    @classmethod
+    def for_links(cls, count: Tensor, host: Tensor, node_graph: Tensor, x: Tensor, y: Tensor, split: bool):
+        """Keep original node IDs for all gathers. Only storage and local ranks are permuted."""
+        if split and (n_max := int(host.max())) > 1:
+            labels = _component_labels(node_graph.numel(), x, y, n_max)
+            reps, group, sizes = torch.unique(labels, sorted=True, return_inverse=True, return_counts=True)
+            if reps.numel() > int((host > 0).sum()):
+                return cls(sizes, sizes.cpu(), group, owners=node_graph[reps])
+        return cls(count, host, node_graph)
+
+    def __init__(self, count: Tensor, host: Tensor, node_graph: Tensor, owners: Tensor | None = None) -> None:
         device = count.device
-        B, N = count.shape[0], node_graph.shape[0]
+        self.group, self.count = node_graph, count
+        self.split = owners is not None
+        B = count.numel()
         size = torch.zeros(B, dtype=torch.long)
         mat = torch.zeros(B, dtype=torch.long)
         vec = torch.zeros(B, dtype=torch.long)
-        cls = torch.where(host > 0, torch.ceil(torch.log2(host.clamp(min=1).double())).long(), -1)
+        cls = _size_classes(host)
         self.buckets = []
         m0 = v0 = 0
         for c in torch.unique(cls).tolist():
@@ -646,8 +733,10 @@ class _Blocks:
             m0, v0 = m0 + n * s * s, v0 + n * s
         self.numel, self.vec_numel = m0, v0
         size, mat, vec = size.to(device), mat.to(device), vec.to(device)
-        start = torch.cumsum(count, 0) - count
-        self.local = torch.arange(N, device=device) - start[node_graph]
+        self.graph_buckets = self.buckets if owners is None else [
+            (s, n, m0, v0, owners[members], counts) for s, n, m0, v0, members, counts in self.buckets
+        ]
+        self.local = _local_ranks(node_graph, count, ordered=not self.split)
         self.row = mat[node_graph] + self.local * size[node_graph]
         self.diag = self.row + self.local
         self.vpos = vec[node_graph] + self.local
@@ -691,8 +780,12 @@ class _LogDet(torch.autograd.Function):
         logdet = M.new_zeros(num_graphs)
         factors = []
         for s, n, m0, _, members, _ in buckets:
-            factor, values = _cholesky_logdet(M[m0:m0 + n * s * s].view(n, s, s))
-            logdet[members] = values
+            matrix = M[m0:m0 + n * s * s].view(n, s, s)
+            if s == 1:
+                factor, values = matrix.reciprocal(), matrix.flatten().log()
+            else:
+                factor, values = _cholesky_logdet(matrix)
+            logdet.index_add_(0, members, values)
             factors.append(factor)
         ctx.buckets, ctx.numel = buckets, M.numel()
         ctx.save_for_backward(*factors)
@@ -704,7 +797,10 @@ class _LogDet(torch.autograd.Function):
         dM = dlogdet.new_zeros(ctx.numel)
         for factor, (s, n, m0, _, members, _) in zip(ctx.saved_tensors, ctx.buckets):
             grad = dM[m0:m0 + n * s * s].view(n, s, s)
-            torch.cholesky_inverse(factor, out=grad)
+            if s == 1:
+                grad.copy_(factor)
+            else:
+                torch.cholesky_inverse(factor, out=grad)
             grad.mul_(dlogdet[members, None, None])
         return dM, None, None
 
@@ -718,9 +814,15 @@ class _Kernel(torch.autograd.Function):
         K = torch.zeros_like(M)
         logdet = M.new_zeros(num_graphs)
         for s, n, m0, _, members, _ in buckets:
-            chol, values = _cholesky_logdet(M[m0:m0 + n * s * s].view(n, s, s))
-            torch.cholesky_inverse(chol, out=K[m0:m0 + n * s * s].view(n, s, s))
-            logdet[members] = values
+            matrix = M[m0:m0 + n * s * s].view(n, s, s)
+            inverse = K[m0:m0 + n * s * s].view_as(matrix)
+            if s == 1:
+                torch.reciprocal(matrix, out=inverse)
+                values = matrix.flatten().log()
+            else:
+                chol, values = _cholesky_logdet(matrix)
+                torch.cholesky_inverse(chol, out=inverse)
+            logdet.index_add_(0, members, values)
         ctx.buckets = buckets
         ctx.save_for_backward(K)
         ctx.set_materialize_grads(False)
@@ -735,7 +837,11 @@ class _Kernel(torch.autograd.Function):
             k = K[m0:m0 + n * s * s].view(n, s, s)
             g = dM[m0:m0 + n * s * s].view(n, s, s)
             if dK is not None:
-                g.sub_(torch.bmm(torch.bmm(k, dK[m0:m0 + n * s * s].reshape(n, s, s)), k))
+                upstream = dK[m0:m0 + n * s * s].reshape(n, s, s)
+                if s == 1:
+                    g.sub_(k.square() * upstream)
+                else:
+                    g.sub_(torch.bmm(torch.bmm(k, upstream), k))
             if dlogdet is not None:
                 g.add_(k * dlogdet[members].view(n, 1, 1))
         return dM, None, None
