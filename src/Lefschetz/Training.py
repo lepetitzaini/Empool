@@ -23,6 +23,7 @@ wall-clock limit.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -30,17 +31,25 @@ import random
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from filelock import FileLock
 from torch import Tensor
 
 from .Datasets import Batch, Data, DatasetInfo, load, loader
 from .MatchingSampler import MatchingSample
 from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
 from .RLOO import rloo_loss
+
+
+def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Settings that must agree before reusing a checkpoint."""
+    operational = {"out", "name", "resume", "epochs", "time_limit", "num_workers", "check_steps", "device"}
+    return {k: v for k, v in settings.items() if k not in operational}
 
 
 @dataclass
@@ -98,18 +107,30 @@ class Config:
     device: str = "cuda"                    # cuda, cuda:N or cpu
     num_workers: int = 0                    # batches take < 1 ms to build; workers only add start-up cost
     out: str = "runs"
-    name: Optional[str] = None              # default: dataset[-task]-seed
+    name: Optional[str] = None              # default: dataset[-task]-seed-config digest
     resume: bool = True
     time_limit: Optional[float] = None      # hours of wall-clock time for this process
     check_steps: int = 20                   # TrainabilityCheck window
     tf32: bool = False                      # TF32 matmuls in the network (the sampler uses sampler_dtype)
     eval_every: int = 1
 
+    pooling: bool = True                    # False skips reduction but keeps the stages
+    score_mode: str = "coupled"             # coupled | independent
+
+    def __post_init__(self) -> None:
+        if self.eval_mode not in ("map", "sample"):
+            raise ValueError(f"unknown eval_mode {self.eval_mode!r}")
+        if self.eval_copies < 1:
+            raise ValueError("eval_copies must be positive")
+        if self.score_mode not in ("coupled", "independent"):
+            raise ValueError(f"unknown score_mode {self.score_mode!r}")
+
     def run_name(self) -> str:
         if self.name:
             return self.name
         parts = [self.dataset] + ([self.task] if self.task else []) + [f"s{self.seed}"]
-        return "-".join(parts)
+        encoded = json.dumps(_experiment(dataclasses.asdict(self)), sort_keys=True, separators=(",", ":")).encode()
+        return "-".join([*parts, hashlib.sha256(encoded).hexdigest()[:16]])
 
     def replace(self, **changes) -> Config:
         unknown = set(changes) - {f.name for f in dataclasses.fields(self)}
@@ -146,6 +167,7 @@ def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
         dropout=cfg.dropout, max_multiplicity=cfg.max_multiplicity, gate="none" if cfg.estimator == "rloo" else cfg.estimator,
         gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
         pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,
+        pooling=cfg.pooling, score_mode=cfg.score_mode,
     )
 
 
@@ -238,6 +260,18 @@ class Stats:
         self.sums[key] = self.sums.get(key, 0) + value * count
         self.counts[key] = self.counts.get(key, 0) + count
 
+    def add_retention(self, initial: Sequence[int], stages: Sequence[Sequence[int]], copies: int) -> None:
+        original = [n * copies for n in initial]
+        previous = original
+        for i, sizes in enumerate(stages, start=1):
+            for k, kept in enumerate(sizes):
+                for prefix, denom in (("kept", original[k]), ("step_kept", previous[k])):
+                    if denom:
+                        key = f"{prefix}{i}_{k}"
+                        self.sums[key] = self.sums.get(key, 0) + kept
+                        self.counts[key] = self.counts.get(key, 0) + denom
+            previous = sizes
+
     def mean(self) -> dict[str, float]:
         return {k: float(v) / self.counts[k] for k, v in self.sums.items()}
 
@@ -264,9 +298,7 @@ def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, s
         stats.add("objective", J.detach().mean(), B)
     stats.add("loss", loss.detach().mean(), B)
     stats.add("copies", copies, B)
-    for i, sizes in enumerate(out.sizes):  # fraction of cells kept by each pooling layer, per dimension
-        for k, n in enumerate(sizes):
-            stats.add(f"kept{i + 1}_{k}", n / max(1, cx.num_cells[k] * copies), B)
+    stats.add_retention(cx.num_cells, out.sizes, copies)
     return surrogate
 
 
@@ -275,12 +307,15 @@ def evaluate(model: EmpoolNet, batches, cfg: Config, info: DatasetInfo, device: 
     """Metrics of one split: MAP matchings, or the average of eval_copies samples per complex."""
     model.eval()
     sample = cfg.eval_mode == "sample"
-    copies = cfg.eval_copies if sample else 1
+    copies = cfg.eval_copies if sample and model.pools else 1
+    generator = torch.Generator(device=device).manual_seed(cfg.seed) if sample and model.pools else None
+    stats = Stats()
     all_scores, all_y, loss_sum, n = [], [], 0.0, 0
     for batch in batches:
         batch = batch.to(device, non_blocking=True)
         B = batch.complex.num_graphs
-        out = model(batch.complex, batch.x, copies=copies, mode="sample" if sample else "map")
+        out = model(batch.complex, batch.x, copies=copies, mode=cfg.eval_mode, generator=generator)
+        stats.add_retention(batch.complex.num_cells, out.sizes, copies)
         s = scores(out.prediction, info.task).view(copies, B, -1).mean(0)
         if not sample:
             loss_sum += float(per_graph_loss(out.prediction, batch.y, info.loss).sum())
@@ -288,6 +323,7 @@ def evaluate(model: EmpoolNet, batches, cfg: Config, info: DatasetInfo, device: 
         all_scores.append(s.float().cpu())
         all_y.append(batch.y.float().cpu())
     result = metrics(torch.cat(all_scores).numpy(), torch.cat(all_y).numpy(), info)
+    result.update(stats.mean(), copies=copies)
     if n:
         result["loss"] = loss_sum / n
     return result
@@ -300,6 +336,37 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
     """Train and evaluate one run; resumes from out/name/last.pt if present. Returns the summary."""
     run_dir = os.path.join(cfg.out, cfg.run_name())
     os.makedirs(run_dir, exist_ok=True)
+    with FileLock(os.path.join(run_dir, ".run.lock"), timeout=0):
+        return _fit(cfg, data, log, run_dir)
+
+
+def _check_experiment(cfg: Config, saved: Mapping[str, Any]) -> None:
+    # These two fields were introduced after the original checkpoint format.
+    legacy = {"pooling": True, "score_mode": "coupled"}
+    expected = _experiment(dataclasses.asdict(cfg))
+    actual = _experiment({**legacy, **saved})
+    changed = sorted(k for k in expected.keys() | actual.keys()
+                     if k not in expected or k not in actual or expected[k] != actual[k])
+    if changed:
+        raise ValueError(f"incompatible run configuration: {', '.join(changed)}")
+
+
+def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]:
+    config_file = Path(run_dir, "config.json")
+    last = os.path.join(run_dir, "last.pt")
+    prior_config = json.loads(config_file.read_text(encoding="utf-8")) if config_file.is_file() else None
+    if prior_config is not None:
+        _check_experiment(cfg, prior_config)
+    saved = None
+    if os.path.isfile(last) and (cfg.resume or prior_config is None):
+        saved = torch.load(last, map_location="cpu", weights_only=False)
+        if "config" in saved:
+            prior_config = saved["config"]
+            _check_experiment(cfg, prior_config)
+        elif prior_config is None:
+            raise ValueError("legacy checkpoint needs its config.json to verify compatibility")
+        if not cfg.resume:
+            saved = None
     device = resolve_device(cfg.device)
     if cfg.tf32 and device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -322,21 +389,27 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
     evals = {s: loader(data, s, cfg.eval_batch_size, num_workers=cfg.num_workers, pin_memory=pin) for s in splits}
 
     state = {"epoch": 0, "best": None, "best_epoch": None, "best_metrics": None, "stopped": False}
-    last = os.path.join(run_dir, "last.pt")
-    if cfg.resume and os.path.exists(last):
-        saved = torch.load(last, map_location=device, weights_only=False)  # our own file
+    if saved is not None:
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         if scheduler is not None and saved["scheduler"] is not None:
-            scheduler.load_state_dict(saved["scheduler"])
+            if cfg.scheduler == "cosine" and prior_config.get("epochs") != cfg.epochs:
+                # LambdaLR sets the next update's rate when constructed. Use the new
+                # horizon immediately, even if the old schedule ended at zero.
+                scheduler = _scheduler(cfg, optimizer, info, last_epoch=saved["scheduler"]["last_epoch"] - 1)
+            else:
+                scheduler.load_state_dict(saved["scheduler"])
         state = saved["state"]
         _set_rng(saved["rng"])
+        del saved
         log(f"resumed {run_dir} at epoch {state['epoch']}")
     else:
-        with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
-            json.dump(dataclasses.asdict(cfg), f, indent=2)
         log(f"{run_dir}: {data!r}")
         log(f"model: {count_parameters(model):,} trainable parameters on {device}")
+    if not cfg.resume or not config_file.is_file() or state["epoch"] == 0:
+        tmp = config_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(dataclasses.asdict(cfg), indent=2), encoding="utf-8")
+        tmp.replace(config_file)
     if state["stopped"] or state["epoch"] >= cfg.epochs:  # finished; raise epochs to train further
         return _finish(run_dir, state, model, cfg)
 
@@ -380,11 +453,11 @@ def fit(cfg: Config, data: Optional[Data] = None, log=print) -> dict[str, Any]:
         if scheduler is not None and not isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
             scheduler.step()
         state["epoch"] = epoch + 1
-        with open(os.path.join(run_dir, "metrics.jsonl"), "a", encoding="utf-8") as f:
+        with open(os.path.join(run_dir, "metrics.jsonl"), "a" if epoch else "w", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         log(_line(row, info))
         state["stopped"] = cfg.scheduler == "plateau" and optimizer.param_groups[0]["lr"] < cfg.min_lr
-        _save(last, model, optimizer, scheduler, state)
+        _save(last, model, optimizer, scheduler, state, cfg)
         if state["stopped"]:
             log(f"learning rate below {cfg.min_lr}: stopping")
             break
@@ -404,7 +477,7 @@ def resolve_device(name: str) -> torch.device:
     return device
 
 
-def _scheduler(cfg: Config, optimizer, info: DatasetInfo):
+def _scheduler(cfg: Config, optimizer, info: DatasetInfo, *, last_epoch: int = -1):
     if cfg.scheduler == "plateau":
         return torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max" if info.higher_is_better else "min",
                                                           factor=cfg.factor, patience=cfg.patience)
@@ -414,7 +487,7 @@ def _scheduler(cfg: Config, optimizer, info: DatasetInfo):
                 return (epoch + 1) / (cfg.warmup_epochs + 1)
             progress = (epoch - cfg.warmup_epochs) / max(1, cfg.epochs - cfg.warmup_epochs)
             return 0.5 * (1 + math.cos(math.pi * min(1.0, progress)))
-        return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, factor, last_epoch=last_epoch)
     if cfg.scheduler == "none":
         return None
     raise ValueError(f"unknown scheduler {cfg.scheduler!r}")
@@ -453,9 +526,9 @@ def _reseed(dl: torch.utils.data.DataLoader, seed: int) -> None:
         generator.manual_seed(seed)
 
 
-def _save(path: str, model, optimizer, scheduler, state: dict) -> None:
+def _save(path: str, model, optimizer, scheduler, state: dict, cfg: Config) -> None:
     tmp = path + ".tmp"
-    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+    torch.save({"config": dataclasses.asdict(cfg), "model": model.state_dict(), "optimizer": optimizer.state_dict(),
                 "scheduler": None if scheduler is None else scheduler.state_dict(), "state": state, "rng": _rng()}, tmp)
     os.replace(tmp, path)  # atomic: a job killed while saving keeps the previous checkpoint
 
@@ -463,7 +536,10 @@ def _save(path: str, model, optimizer, scheduler, state: dict) -> None:
 def _finish(run_dir: str, state: dict, model, cfg: Config) -> dict:
     summary = {"done": True, "run_dir": run_dir, "epochs": state["epoch"], "stopped_early": state["stopped"],
                "best_epoch": state["best_epoch"], "best_val": state["best"], **(state["best_metrics"] or {}),
-               "parameters": count_parameters(model), "config": dataclasses.asdict(cfg)}
+               "parameters": count_parameters(model), "total_parameters": count_parameters(model, trainable=False),
+               "message_passing_layers": len(model.encoder.layers) + sum(len(b.layers) for b in model.blocks),
+               "readout_stages": len(model.blocks) + 1 if model.jk == "cat" else 1,
+               "config": dataclasses.asdict(cfg)}
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary

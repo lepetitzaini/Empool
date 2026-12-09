@@ -19,12 +19,6 @@ The tests generate small complexes and a local MANTRA-format fixture. Training, 
 
 The sampler tests also compare analytic gradients with differentiation of the enumerated law. The reduction tests use a dense reference that eliminates one pair at a time, including both multiplicity counts for geometric unit pivots.
 
-### Known failures
-
-One strict expected failure in `test_training_pipeline.py` tracks checkpoint reuse when changing estimators.
-
-Run `python -m pytest -m xfail --runxfail -q` to reproduce it. A repaired test becomes an unexpected pass and fails CI until its marker is removed.
-
 ### Continuous integration
 
 GitHub Actions builds and installs the wheel on Python 3.10 and 3.12 using CPU PyTorch 2.9.1. Pushes, pull requests and manual runs execute the suite. Each matrix job uploads JUnit results and a coverage XML report with branch measurements. The successful Python 3.12 job also makes its wheel available as a workflow artifact.

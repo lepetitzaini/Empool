@@ -26,7 +26,7 @@ from .FeaturePooling import FeaturePooling
 from .MatchingSampler import MatchingSample, MatchingSampler
 from .MuLefschetzComplex import MuLefschetzComplex
 from .Reduction import reduce
-from .Scorer import Scorer
+from .Scorer import ScoreMode, Scorer
 
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
 Inputs = Union[Sequence[Optional[Tensor]], Mapping[int, Optional[Tensor]]]
@@ -64,10 +64,11 @@ class EmpoolLayer(nn.Module):
         pool_layers: int = 2,
         sampler_dtype: torch.dtype = torch.float64,
         learn_scores: bool = True,
+        score_mode: ScoreMode = "coupled",
         **sampler_options,
     ) -> None:
         super().__init__()
-        self.scorer = Scorer(dim, channels, layers=scorer_layers, gap=gap, merge=merge)
+        self.scorer = Scorer(dim, channels, layers=scorer_layers, gap=gap, merge=merge, score_mode=score_mode)
         self.pool = FeaturePooling(dim, channels, layers=pool_layers, gate=gate)
         self.sampler = MatchingSampler(gap=gap, span=span, rule=rule, dtype=sampler_dtype, **sampler_options)
         self.learn_scores = bool(learn_scores)
@@ -101,7 +102,7 @@ class EmpoolLayer(nn.Module):
 class Output(NamedTuple):
     """prediction: (copies * num_graphs, out_channels), copy-major (copy s of graph b is row s * B + b).
     samples: the MatchingSample of each pooling layer (log_prob is None without probabilities).
-    sizes: num_cells of the whole batch after each pooling layer (host ints, free to log)."""
+    sizes: num_cells of the whole batch after each stage, including identity stages."""
 
     prediction: Tensor
     samples: list[MatchingSample]
@@ -126,7 +127,8 @@ class EmpoolNet(nn.Module):
         out_channels: prediction width.
         channels: feature width everywhere.
         encoder_layers: CellularLayers before the first pooling layer.
-        pools: number of Empool layers (0: the same network without pooling).
+        pools: number of stages after the encoder (0: encoder only).
+        pooling: reduce before each stage. False keeps the input complex and every backbone block.
         block_layers: CellularLayers after each pooling layer.
         jk: "cat" or "last" (see above).
         readout: "sum" or "mean".
@@ -160,6 +162,8 @@ class EmpoolNet(nn.Module):
         pool_layers: int = 2,
         sampler_dtype: torch.dtype = torch.float64,
         learn_scores: bool = True,
+        pooling: bool = True,
+        score_mode: ScoreMode = "coupled",
         **sampler_options,
     ) -> None:
         super().__init__()
@@ -174,8 +178,8 @@ class EmpoolNet(nn.Module):
         self.encoder = Backbone(dim, channels, encoder_layers, max_multiplicity, dropout)
         self.pools = nn.ModuleList([
             EmpoolLayer(dim, channels, gate, gap, span, merge, rule, scorer_layers, pool_layers,
-                        sampler_dtype, learn_scores, **sampler_options)
-            for _ in range(pools)
+                        sampler_dtype, learn_scores, score_mode, **sampler_options)
+            for _ in range(pools if pooling else 0)
         ])
         self.blocks = nn.ModuleList([Backbone(dim, channels, block_layers, max_multiplicity, dropout) for _ in range(pools)])
         stages = pools + 1 if jk == "cat" else 1
@@ -229,10 +233,11 @@ class EmpoolNet(nn.Module):
             reads = [r.repeat(copies, 1) for r in reads]
         samples, sizes = [], []
         probabilities = True if require_probabilities else None
-        for pool, block in zip(self.pools, self.blocks):
-            cx, h, sample = pool(cx, h, mode, probabilities=probabilities, generator=generator)
+        for i, block in enumerate(self.blocks):
+            if self.pools:
+                cx, h, sample = self.pools[i](cx, h, mode, probabilities=probabilities, generator=generator)
+                samples.append(sample)
             h = block(cx, h)
-            samples.append(sample)
             sizes.append(list(cx.num_cells))
             if self.jk == "cat":
                 reads.append(readout(cx, h, self.readout))

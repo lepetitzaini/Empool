@@ -9,13 +9,14 @@ from pathlib import Path
 import pytest
 import torch
 import yaml
+from filelock import FileLock, Timeout
 
 from Lefschetz.Datasets import Batch, DatasetInfo, load, loader
 from Lefschetz.Homology import homology_z, unbatch
 from Lefschetz.Lifting import graph_complex
 from Lefschetz.Model import TrainabilityCheck
 from Lefschetz.MuLefschetzComplex import MuLefschetzComplex
-from Lefschetz.Training import Config, Stats, build_model, fit, per_graph_loss, regularised, train_step
+from Lefschetz.Training import Config, Stats, build_model, evaluate, fit, per_graph_loss, regularised, train_step
 
 CLI = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
 
@@ -56,7 +57,8 @@ def test_dataset_cache_splits_duplicate_ids_and_subdivision(mantra_root):
 @pytest.mark.integration
 @pytest.mark.parametrize("settings", [
     {"estimator": "rloo"}, {"estimator": "magic", "copies": 1}, {"pools": 0}, {"learn_scores": False},
-], ids=["rloo", "magic", "no-pool", "frozen"])
+    {"score_mode": "independent"},
+], ids=["rloo", "magic", "encoder-only", "frozen", "independent"])
 def test_optimizer_step_updates_registered_parameters(training_case, settings):
     cfg, data = training_case
     cfg = cfg.replace(**settings)
@@ -114,10 +116,6 @@ def test_cli_resume_reproduces_uninterrupted_training(training_case, tmp_path):
     rows = [json.loads(line) for line in (resumed / "metrics.jsonl").read_text().splitlines()]
     assert [r["epoch"] for r in rows] == [1, 2]
     assert all(math.isfinite(r["train_loss"]) and math.isfinite(r["test_metric"]) for r in rows)
-
-
-class KnownTrainingDefect(AssertionError):
-    """Only the reproduced discrepancy is eligible for an expected failure."""
 
 
 @pytest.mark.integration
@@ -210,17 +208,140 @@ def test_frozen_forest_regularizers_against_exact_forests(entropy, ratio):
 
 
 @pytest.mark.integration
-@pytest.mark.xfail(raises=KnownTrainingDefect, reason="incompatible ablations can resume the same checkpoint")
 def test_default_resume_protects_other_ablations(training_case):
     cfg, data = training_case
     cfg = cfg.replace(epochs=1)
-    first = fit(cfg, data, log=lambda _: None)
-    try:
-        changed = fit(cfg.replace(estimator="magic", copies=1), data, log=lambda _: None)
-    except ValueError as exc:
-        # A configuration mismatch may also be detected by a resume guard.
-        if any(word in str(exc).lower() for word in ("config", "incompatible", "estimator")):
-            return
-        raise
-    if first["run_dir"] == changed["run_dir"]:
-        raise KnownTrainingDefect("two different estimators reused the same run directory")
+    first = fit(cfg, data)
+    changed = fit(cfg.replace(estimator="magic", copies=1), data)
+    assert first["run_dir"] != changed["run_dir"]
+    for summary in (first, changed):
+        checkpoint = torch.load(Path(summary["run_dir"], "last.pt"), weights_only=False)
+        assert checkpoint["config"]["estimator"] == summary["config"]["estimator"]
+
+
+@pytest.mark.unit
+def test_run_id_distinguishes_experiments_and_allows_operational_changes():
+    cfg = Config()
+    controls = [cfg.replace(**change) for change in (
+        {"pooling": False}, {"score_mode": "independent"}, {"learn_scores": False},
+        {"estimator": "magic"}, {"eval_mode": "sample"}, {"split_seed": 2}, {"lr": 0.02},
+    )]
+    names = {run.run_name() for run in [cfg, *controls]}
+    assert len(names) == len(controls) + 1
+    assert cfg.run_name() == cfg.replace(epochs=1200, time_limit=1, device="cpu", out="new").run_name()
+
+
+@pytest.mark.integration
+def test_concurrent_fit_cannot_share_a_run_directory(training_case):
+    cfg, data = training_case
+    run = Path(cfg.out, cfg.run_name())
+    run.mkdir(parents=True)
+    with FileLock(run / ".run.lock"), pytest.raises(Timeout):
+        fit(cfg, data)
+    assert not (run / "last.pt").exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("legacy", [False, True])
+def test_named_resume_checks_config_before_writing_and_allows_more_epochs(training_case, legacy):
+    cfg, data = training_case
+    cfg = cfg.replace(name="existing-run", epochs=1)
+    run = Path(fit(cfg, data)["run_dir"])
+    old_model = torch.load(run / "last.pt", weights_only=False)["model"]
+    if legacy:
+        saved = torch.load(run / "last.pt", weights_only=False)
+        del saved["config"]
+        torch.save(saved, run / "last.pt")
+        fields = json.loads((run / "config.json").read_text())
+        for field in ("pooling", "score_mode"):
+            del fields[field]
+        (run / "config.json").write_text(json.dumps(fields))
+    else:
+        (run / "config.json").unlink()  # checkpoint itself must be sufficient
+    files = {p: p.read_bytes() for p in run.iterdir() if p.is_file()}
+    with pytest.raises(ValueError, match="incompatible.*learn_scores"):
+        fit(cfg.replace(learn_scores=False), data)
+    assert all(p.read_bytes() == content for p, content in files.items())
+    if legacy:
+        missing = run / "config.json"
+        missing.rename(run / "original.json")
+        with pytest.raises(ValueError, match="legacy checkpoint needs"):
+            fit(cfg, data)
+        (run / "original.json").rename(missing)
+    assert fit(cfg.replace(epochs=2, check_steps=0), data)["epochs"] == 2
+    rows = [json.loads(s) for s in (run / "metrics.jsonl").read_text().splitlines()]
+    assert [r["epoch"] for r in rows] == [1, 2]
+    assert rows[1]["lr"] == pytest.approx(cfg.lr / 2)
+    new_model = torch.load(run / "last.pt", weights_only=False)["model"]
+    assert any(not torch.equal(value, new_model[k]) for k, value in old_model.items())
+
+
+@pytest.mark.unit
+def test_rank_retention_uses_cell_totals_across_draws_and_batches():
+    stats = Stats()
+    stats.add_retention([5, 1, 0], [[6, 0, 0], [3, 0, 0]], copies=2)
+    stats.add_retention([2, 0, 0], [[4, 0, 0], [3, 0, 0]], copies=2)
+    assert stats.mean() == pytest.approx({
+        "kept1_0": 10/14, "step_kept1_0": 10/14, "kept2_0": 6/14, "step_kept2_0": 6/10,
+        "kept1_1": 0, "step_kept1_1": 0, "kept2_1": 0,
+    })
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("jk", ["cat", "last"])
+def test_no_pooling_runs_every_block_on_original_complex(training_case, jk):
+    cfg, data = training_case
+    cfg = cfg.replace(jk=jk, pools=2)
+    baseline = build_model(cfg.replace(pooling=False), data.info).eval()
+    pooled = build_model(cfg, data.info)
+    assert not baseline.pools and len(pooled.pools) == 2
+    def shapes(model):
+        return {k: v.shape for k, v in model.named_parameters() if not k.startswith("pools.")}
+    assert shapes(baseline) == shapes(pooled)
+    batch = data.store.batch([0, 5])
+    visited = []
+    for block in baseline.blocks:
+        block.register_forward_pre_hook(lambda _, args: visited.append(args[0]))
+    out = baseline(batch.complex, batch.x)
+    assert visited == [batch.complex, batch.complex]
+    assert out.samples == [] and out.sizes == [list(batch.complex.num_cells)] * 2
+    summary = fit(cfg.replace(pooling=False, epochs=1), data)
+    assert summary["message_passing_layers"] == 3
+    assert summary["readout_stages"] == (3 if jk == "cat" else 1)
+    assert summary["val_step_kept2_0"] == summary["test_kept2_2"] == 1
+
+
+@pytest.mark.integration
+def test_sampled_retention_and_map_on_tied_forest_scores():
+    cx = graph_complex(20, [(i, i + 1) for i in range(19)])
+    info = DatasetInfo("path", 1, [0, 0], 1, "regression", "mse", "mae", False)
+    batch = Batch(cx, [None, None], torch.zeros(1, 1), torch.tensor([0]))
+    cfg = Config(channels=4, pools=1, eval_mode="sample", eval_copies=12, seed=33)
+    model = build_model(cfg, info)
+    def run(settings):
+        return evaluate(model, [batch], settings, info, torch.device("cpu"))
+    learned = run(cfg)
+    model.pools[0].scorer.requires_grad_(False)
+    model.pools[0].learn_scores = False
+    torch.rand(5)  # unrelated draws must not change the evaluation sample
+    frozen = run(cfg.replace(learn_scores=False))
+    assert learned == frozen and frozen["copies"] == 12
+    assert 0 < frozen["step_kept1_0"] == frozen["kept1_0"] < 1
+    assert run(cfg.replace(eval_mode="map"))["kept1_0"] == 1
+
+
+@pytest.mark.e2e
+def test_paired_forest_cli_trains_both_arms(training_case, tmp_path):
+    cfg, _ = training_case
+    cfg = cfg.replace(name="pair", epochs=1, eval_copies=3, eval_mode="map")
+    path = tmp_path / "paired.yaml"
+    path.write_text(yaml.safe_dump(vars(cfg)))
+    subprocess.run([sys.executable, str(CLI), "--compare-forests", str(path)],
+                   cwd=tmp_path, check=True, timeout=90)
+    for label, learned in (("learned", True), ("frozen", False)):
+        run = Path(cfg.out, "pair-" + label)
+        summary = json.loads((run / "summary.json").read_text())
+        assert summary["config"]["learn_scores"] is learned
+        assert summary["config"]["eval_mode"] == "sample"
+        assert summary["val_copies"] == summary["test_copies"] == 3
+        assert 0 < summary["test_kept1_0"] <= 1

@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",          # install the wheel matching the machine's CUDA first
     "numpy",
+    "filelock",           # one training writer per run directory
     "networkx>=3.1",       # chordless_cycles(length_bound=...)
     "pyyaml",
     "scikit-learn",

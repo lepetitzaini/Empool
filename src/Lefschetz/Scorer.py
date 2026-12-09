@@ -14,6 +14,27 @@ from .PairingGraph import PairingGraph
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
 
 
+ScoreMode = Literal["coupled", "independent"]
+
+
+class _SymmetricForm(nn.Module):
+    """One coefficient per unordered channel pair of a symmetric matrix."""
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        row, col = torch.tril_indices(width, width)
+        indices = torch.empty(width, width, dtype=torch.long)
+        ids = torch.arange(row.numel())
+        indices[row, col] = ids
+        indices[col, row] = ids
+        self.register_buffer("indices", indices, persistent=False)
+        self.weight = nn.Parameter(torch.zeros(row.numel()))
+
+    def forward(self, nodes: Tensor, left: Tensor, right_features: Tensor) -> Tensor:
+        projected = nodes @ self.weight[self.indices]
+        return (projected[left] * right_features).sum(dim=1)
+
+
 class Scorer(nn.Module):
     """Scores of the forest distribution at each level k (notes, Section 2.3):
 
@@ -53,6 +74,9 @@ class Scorer(nn.Module):
         merge: initial rho, below gap.
         norm: None or "layer", after each hidden Linear of the MLPs.
         act: activation class.
+        score_mode: "independent" uses affine root scores and symmetric bilinear endpoint
+            scores. Zero link weights and a root bias of -merge give the same initial
+            forest law as coupled scores. The sampler still applies its span and gap.
 
     With DistributedDataParallel: every parameter of a level gets a gradient whenever that
     level has nodes in the batch (o_k receives zeros when there are no ground links). If a
@@ -70,6 +94,7 @@ class Scorer(nn.Module):
         merge: float = 0.0,
         norm: Literal["layer"] | None = None,
         act: type[nn.Module] = nn.ReLU,
+        score_mode: ScoreMode = "coupled",
     ) -> None:
         super().__init__()
         if dim < 1:
@@ -78,6 +103,9 @@ class Scorer(nn.Module):
             raise ValueError("the MLPs need at least one layer")
         if gap is not None and merge >= gap:
             raise ValueError(f"merge = {merge} must be below gap = {gap}")
+        if score_mode not in ("coupled", "independent"):
+            raise ValueError(f"unknown score_mode {score_mode!r}")
+        self.score_mode = score_mode
         self.dim = int(dim)
         self.gap = gap
         self.merge = float(merge)
@@ -90,19 +118,23 @@ class Scorer(nn.Module):
         for k in range(1, dim + 1):
             cn, cl = self.channels[_node_dim(k)], self.channels[_link_dim(k)]
             width = rank or cn
-            root = nn.Linear(cn, 1, bias=False)
+            root = nn.Linear(cn, 1, bias=score_mode == "independent")
             nn.init.zeros_(root.weight)
+            self.root.append(root)
+            if k >= 2:
+                self.ground[str(k)] = nn.Parameter(torch.zeros(cn))
+            if score_mode == "independent":
+                nn.init.constant_(root.bias, -merge)
+                self.link.append(_SymmetricForm(cn))
+                continue
             mlp = _mlp(cl + cn + width, hidden or cn, layers, act, norm)
             nn.init.zeros_(mlp[-1].weight)
             nn.init.constant_(mlp[-1].bias, bias)
-            self.root.append(root)
             self.proj.append(nn.Linear(cn, width, bias=False))
             self.link.append(mlp)
-            if k >= 2:  # the primal level has no ground links
-                self.ground[str(k)] = nn.Parameter(torch.zeros(cn))
 
     def extra_repr(self) -> str:
-        return f"dim={self.dim}, channels={self.channels}, gap={self.gap}, merge={self.merge}"
+        return f"dim={self.dim}, channels={self.channels}, gap={self.gap}, merge={self.merge}, score_mode={self.score_mode!r}"
 
     def bind(self, features: Features) -> Callable[[int, PairingGraph], tuple[Tensor, Tensor]]:
         """The callable MatchingSampler expects: (k, graph) -> (a over node cells, b over graph.links)."""
@@ -118,18 +150,22 @@ class Scorer(nn.Module):
             if h.dim() != 2 or h.shape[1] != self.channels[j]:
                 raise ValueError(f"features[{j}] has shape {tuple(h.shape)}, expected width {self.channels[j]}")
         a = self.root[i](H).squeeze(1)
-        PH = self.proj[i](H)
         x, y = graph.ends[:, 0], graph.ends[:, 1]
         ground = y < 0
         y = y.clamp(min=0)
-        hx, hy, px, py, ax, ay = H[x], H[y], PH[x], PH[y], a[x], a[y]
+        hy = H[y]
+        if k >= 2:
+            hy = torch.where(ground.unsqueeze(1), self.ground[str(k)], hy)
+        if self.score_mode == "independent":
+            return a, self.link[i](H, x, hy)
+        PH = self.proj[i](H)
+        px, py, ax, ay = PH[x], PH[y], a[x], a[y]
         if k >= 2:
             o = self.ground[str(k)]
             g = ground.unsqueeze(1)
-            hy = torch.where(g, o, hy)
             py = torch.where(g, self.proj[i](o), py)
             ay = torch.where(ground, ax, ay)
-        r = self.link[i](torch.cat([S[graph.links], hx + hy, px * py], dim=1)).squeeze(1)
+        r = self.link[i](torch.cat([S[graph.links], H[x] + hy, px * py], dim=1)).squeeze(1)
         rho = r if self.gap is None else self.gap - F.softplus(self.gap - r)
         return a, torch.minimum(ax, ay) + rho
 
