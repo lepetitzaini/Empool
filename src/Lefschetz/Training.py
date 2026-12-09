@@ -5,6 +5,8 @@
 
 T1 ("rloo") and T3 ("value") differentiate the sampled forest law with leave-one-out REINFORCE.
 T3 also differentiates the loss through the value gates. T2 ("magic") uses one draw and the gate gradient alone.
+Unregularised T1 computes only the forest scores needed by RLOO. Set log_t1_entropy=True
+to report detached conditional entropy on the same draws.
 Evaluation takes the MAP matching (eval_mode="map") or averages eval_copies samples (eval_mode="sample").
 
 Unbiasedness of T1 needs each graph's loss to depend on its own draws only: the model has no batch
@@ -41,14 +43,15 @@ from filelock import FileLock
 from torch import Tensor
 
 from .Datasets import Batch, Data, DatasetInfo, load, loader
-from .MatchingSampler import MatchingSample
+from .MatchingSampler import MatchingSample, ProbabilityRequest
 from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
 from .RLOO import rloo_loss
 
 
 def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Settings that must agree before reusing a checkpoint."""
-    operational = {"out", "name", "resume", "epochs", "time_limit", "num_workers", "check_steps", "device"}
+    operational = {"out", "name", "resume", "epochs", "time_limit", "num_workers", "check_steps", "device",
+                   "log_t1_entropy"}
     return {k: v for k, v in settings.items() if k not in operational}
 
 
@@ -116,6 +119,7 @@ class Config:
 
     pooling: bool = True                    # False skips reduction but keeps the stages
     score_mode: str = "coupled"             # coupled | independent
+    log_t1_entropy: bool = False            # exact diagnostic for ungated, unregularised T1
 
     def __post_init__(self) -> None:
         if self.eval_mode not in ("map", "sample"):
@@ -283,15 +287,19 @@ def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, s
     copies = model.training_copies(cfg.copies)
     if copies < (2 if rloo else 1):
         raise ValueError(f"copies = {copies} is too small for estimator {cfg.estimator!r}")
-    require_probabilities = rloo or bool(cfg.entropy_weight or cfg.ratio_weight)
-    out = model(cx, batch.x, copies=copies, require_probabilities=require_probabilities)
+    has_regularizers = bool(cfg.entropy_weight or cfg.ratio_weight)
+    request: ProbabilityRequest = rloo or has_regularizers
+    if rloo and not has_regularizers and all(p.gate == "none" for p in model.pools):
+        request = "rloo_entropy" if cfg.log_t1_entropy else "rloo"
+    out = model(cx, batch.x, copies=copies, require_probabilities=request)
     y = batch.y if copies == 1 else batch.y.repeat(copies, 1)
     loss = per_graph_loss(out.prediction, y, info.loss)
     if rloo:
         result = rloo_loss(loss, out.samples, copies, cfg.entropy_weight, cfg.ratio_weight, cfg.ratio_target)
         surrogate = result.surrogate
         stats.add("objective", result.objective, B)
-        stats.add("entropy", result.entropy, B)
+        if result.entropy is not None:
+            stats.add("entropy", result.entropy, B)
     else:
         J = regularised(loss, out.samples, cfg)
         surrogate = J.mean()

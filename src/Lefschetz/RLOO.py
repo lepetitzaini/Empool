@@ -16,13 +16,14 @@ class RLOOLoss(NamedTuple):
     """surrogate: backpropagate this. Its value is not the objective.
     objective: mean over graphs and copies of loss + regularisers: the value to log.
     loss, entropy, ratio: their means, for logging (entropy and ratio unweighted).
+    Entropy is None if the sampler did not measure it.
     advantage: (copies, num_graphs), the leave-one-out advantages.
     All but surrogate are detached."""
 
     surrogate: Tensor
     objective: Tensor
     loss: Tensor
-    entropy: Tensor
+    entropy: Tensor | None
     ratio: Tensor
     advantage: Tensor
 
@@ -54,8 +55,8 @@ def rloo_loss(
         loss: (copies * num_graphs,) per-graph task loss, copy-major, as produced by
             cx.repeat(copies) (the copies of graph b are b, b + B, ...). Use reduction="none"
             in the criterion.
-        samples: the MatchingSample of each pooling layer, drawn with probabilities=True; their
-            log-probabilities add up.
+        samples: the MatchingSample of each pooling layer. Full statistics support regularisers.
+            Ungated, unregularised T1 may use the reduced RLOO terms with the same copy grouping.
         copies: draws per complex, S >= 2. Use 4 by default, 8 with memory to spare.
         entropy_weight, ratio_weight: lambda_H and lambda_r.
         ratio_target: r*, one value for every level or a mapping level -> value.
@@ -72,30 +73,50 @@ def rloo_loss(
         raise ValueError(f"loss must be (copies * num_graphs,), got {tuple(loss.shape)} for {copies} copies")
     if not samples:
         raise ValueError("no samples")
+    terms = []
     for s in samples:
-        if s.log_prob is None:
+        term = s.log_prob
+        if getattr(s, "rloo_score", None) is not None:
+            if s.rloo_copies is not None and copies != s.rloo_copies:
+                raise ValueError("RLOO copies must match the shared top-level draws")
+            if entropy_weight or ratio_weight:
+                raise ValueError("regularisers need full probabilities")
+            term = s.rloo_score
+        if term is None:
             raise ValueError("draw the matchings with probabilities=True")
-        if s.log_prob.shape != loss.shape:
-            raise ValueError(f"log_prob has shape {tuple(s.log_prob.shape)}, loss {tuple(loss.shape)}")
+        if term.shape != loss.shape:
+            raise ValueError(f"score term has shape {tuple(term.shape)}, loss {tuple(loss.shape)}")
+        terms.append(term)
     if reduction not in ("mean", "sum"):
         raise ValueError(f"unknown reduction {reduction!r}")
     B = loss.shape[0] // copies
 
-    log_prob = torch.stack([s.log_prob for s in samples]).sum(0).to(loss.dtype)
-    entropy = torch.stack([s.entropy for s in samples]).sum(0).to(loss.dtype)
-    ratio = loss.new_zeros(loss.shape)
+    score = torch.stack(terms).sum(0).to(loss.dtype)
+    J = loss
+    entropy = None
+    if entropy_weight:
+        if any(s.entropy is None for s in samples):
+            raise ValueError("entropy regularisation needs full probabilities")
+        entropy = torch.stack([s.entropy for s in samples]).sum(0).to(loss.dtype)
+        J = J - entropy_weight * entropy
+    elif all(s.entropy is not None for s in samples):
+        entropy = torch.stack([s.entropy.detach() for s in samples]).sum(0).to(loss.dtype)
+    ratio = loss.new_zeros(())
     if ratio_weight:
         for s in samples:
             for k, lv in s.levels.items():
                 n = lv.num_nodes
+                if lv.expected_roots is None:
+                    raise ValueError("ratio regularisation needs expected root counts")
                 target = ratio_target[k] if isinstance(ratio_target, Mapping) else ratio_target
                 term = (lv.expected_roots.to(loss.dtype) / n.clamp(min=1) - target) ** 2
                 ratio = ratio + torch.where(n > 0, term, 0.0)
-    J = loss - entropy_weight * entropy + ratio_weight * ratio
+        J = J + ratio_weight * ratio
 
     Jd = J.detach().view(copies, B)
     advantage = Jd - (Jd.sum(0, keepdim=True) - Jd) / (copies - 1)
-    per_graph = J + advantage.reshape(-1) * log_prob
+    per_graph = J + advantage.reshape(-1) * score
     surrogate = per_graph.mean() if reduction == "mean" else per_graph.sum()
-    return RLOOLoss(surrogate, J.detach().mean(), loss.detach().mean(), entropy.detach().mean(),
+    return RLOOLoss(surrogate, J.detach().mean(), loss.detach().mean(),
+                    entropy.detach().mean() if entropy is not None else None,
                     ratio.detach().mean(), advantage)

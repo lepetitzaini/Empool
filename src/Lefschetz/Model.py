@@ -23,7 +23,7 @@ from torch import Tensor, nn
 
 from .Backbone import Backbone, CellEmbedding, readout
 from .FeaturePooling import FeaturePooling
-from .MatchingSampler import MatchingSample, MatchingSampler
+from .MatchingSampler import MatchingSample, MatchingSampler, ProbabilityRequest
 from .MuLefschetzComplex import MuLefschetzComplex
 from .Reduction import reduce
 from .Scorer import ScoreMode, Scorer
@@ -87,14 +87,25 @@ class EmpoolLayer(nn.Module):
         cx: MuLefschetzComplex,
         h: Features,
         mode: Optional[Mode] = None,
-        probabilities: Optional[bool] = None,
+        probabilities: Optional[ProbabilityRequest] = None,
         generator: Optional[torch.Generator] = None,
+        *,
+        copies: int = 1,
     ) -> tuple[MuLefschetzComplex, dict[int, Tensor], MatchingSample]:
         if mode is None:
             mode = "sample" if self.training else "map"
         if probabilities is None:
             probabilities = (self.training and self.learn_scores) or self.gate != "none"
-        sample = self.sampler(cx, self.scorer.bind(h), mode, probabilities, generator)
+        if copies < 1:
+            raise ValueError("copies must be at least 1")
+        if probabilities in ("rloo", "rloo_entropy") and (self.gate != "none" or mode != "sample"):
+            raise ValueError("the RLOO score-only path requires ungated sampled forests")
+        top = None
+        if copies > 1:
+            top = self.sampler.repeat_top(cx, self.scorer.bind(h), copies)
+            cx = cx.repeat(copies)
+            h = [h[k].repeat(copies, 1) for k in range(cx.dim + 1)]
+        sample = self.sampler(cx, self.scorer.bind(h), mode, probabilities, generator, _top=top)
         reduction = reduce(sample.matching)
         return reduction.complex, self.pool(reduction, h, sample.log_routing), sample
 
@@ -214,11 +225,12 @@ class EmpoolNet(nn.Module):
         mode: Optional[Mode] = None,
         generator: Optional[torch.Generator] = None,
         *,
-        require_probabilities: bool = False,
+        require_probabilities: ProbabilityRequest = False,
     ) -> Output:
         """Return copy-major predictions and per-layer samples for the k-cell inputs x[k].
 
-        require_probabilities requests forest statistics even for a frozen scorer.
+        True requests full forest statistics even for a frozen scorer. "rloo" requests only
+        the ungated score-function terms; "rloo_entropy" also measures detached entropy.
         By default each layer computes the statistics its estimator or gates need.
         """
         if copies < 1:
@@ -228,14 +240,16 @@ class EmpoolNet(nn.Module):
         h = self.encoder(cx, self.embed(cx, x))
         reads = [readout(cx, h, self.readout)] if self.jk == "cat" else []
         if copies > 1:
-            cx = cx.repeat(copies)
-            h = [t.repeat(copies, 1) for t in h]
             reads = [r.repeat(copies, 1) for r in reads]
+            if not self.pools:
+                cx = cx.repeat(copies)
+                h = [t.repeat(copies, 1) for t in h]
         samples, sizes = [], []
-        probabilities = True if require_probabilities else None
+        probabilities = require_probabilities or None
         for i, block in enumerate(self.blocks):
             if self.pools:
-                cx, h, sample = self.pools[i](cx, h, mode, probabilities=probabilities, generator=generator)
+                cx, h, sample = self.pools[i](cx, h, mode, probabilities=probabilities, generator=generator,
+                                              copies=copies if i == 0 else 1)
                 samples.append(sample)
             h = block(cx, h)
             sizes.append(list(cx.num_cells))

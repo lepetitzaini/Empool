@@ -125,6 +125,23 @@ class PairingGraph:
     def num_links(self) -> int:
         return int(self.links.shape[0])
 
+    def repeat(self, cx: MuLefschetzComplex, copies: int) -> PairingGraph:
+        """Lift this graph to cx.repeat(copies), keeping ground and missing-entry sentinels."""
+        if copies < 1:
+            raise ValueError("copies must be positive")
+        if copies == 1:
+            return self
+        offsets = torch.arange(copies, device=self.links.device)
+        links = self.links + offsets[:, None] * cx.num_cells[self.link_dim]
+
+        def endpoints(values: Tensor, stride: int) -> Tensor:
+            shifted = values + offsets[:, None, None] * stride
+            return torch.where(values < 0, values, shifted).reshape(-1, 2)
+
+        return PairingGraph(self.level, copies * self.num_nodes, self.node_mask.repeat(copies),
+                            links.flatten(), endpoints(self.ends, self.num_nodes),
+                            endpoints(self.entry, cx.mu_index[self.level].shape[1]))
+
     def is_ground(self) -> Tensor:
         """(L,) bool: which links join a node to the ground."""
         return self.ends[:, 1] < 0

@@ -120,3 +120,12 @@ def test_missing_multilabel_targets_carry_no_loss_or_gradient():
     torch.testing.assert_close(loss, torch.tensor([2., 1.]).log())
     loss.sum().backward()
     torch.testing.assert_close(logits.grad, torch.tensor([[-0.5, 0.], [0., 0.]]))
+
+
+def test_zero_entropy_weight_keeps_the_diagnostic_out_of_backward():
+    logits = torch.tensor([0.4, -0.2], requires_grad=True)
+    entropy = torch.tensor([0.8, 0.8], requires_grad=True)
+    sample = MatchingSample(None, {}, logits.log_softmax(0), entropy, None)
+    result = rloo_loss(torch.tensor([0., 2.]), sample, 2)
+    torch.testing.assert_close(result.entropy, entropy.detach().mean())
+    assert torch.autograd.grad(result.surrogate, entropy, allow_unused=True)[0] is None

@@ -118,3 +118,23 @@ def test_draws_and_every_routing_event_against_enumeration(pairing, fallback):
         equal_event = values[:, None, :] == values[None, :, :]
         expected = (prob[:, None, None] * equal_event).sum(0)
         torch.testing.assert_close(actual.exp().reshape(copies, -1), expected[ids], rtol=1e-10, atol=1e-12)
+
+
+def test_score_only_conditional_logdet_and_gradient_against_enumeration(pairing):
+    cx, k, graph, a, b, forests = pairing
+    logits = log_weights(forests, a, b)
+    logp = logits.log_softmax(0)
+    sampler = MatchingSampler(gap=None, span=None)
+    for request in ("rloo", "rloo_entropy"):
+        level = sampler.level(cx, graph, a, b, probabilities=request,
+                              generator=torch.Generator().manual_seed(19))
+        chosen = (forests.parents == level.parent).all(1).nonzero().item()
+        torch.testing.assert_close(level.log_prob[0], logp[chosen])
+        torch.testing.assert_close(torch.autograd.grad(level.log_prob.sum(), (a, b)),
+                                   torch.autograd.grad(logp[chosen], (a, b), retain_graph=True))
+        assert level.log_q_node is level.log_q_link is level.root_prob is level.link_prob is None
+        if request == "rloo":
+            assert level.entropy is None
+        else:
+            torch.testing.assert_close(level.entropy[0], -(logp.exp() * logp).sum())
+            assert not level.entropy.requires_grad

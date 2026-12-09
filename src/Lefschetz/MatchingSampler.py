@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
-from typing import Literal, Union
+from typing import Literal, NamedTuple, Union
 
 import torch
 from torch import Tensor
@@ -16,6 +16,16 @@ Scores = Union[
     Mapping[int, tuple[Tensor, Tensor]],
     Callable[[int, PairingGraph], tuple[Tensor, Tensor]],
 ]
+
+# True preserves the public, exact probability API. The two RLOO requests omit gates.
+ProbabilityRequest = Union[bool, Literal["rloo", "rloo_entropy"]]
+
+
+class _RepeatedTop(NamedTuple):
+    graph: PairingGraph    # copy-major indexing for the independent draws
+    node_score: Tensor     # scored on the original batch
+    link_score: Tensor
+    copies: int
 
 
 class MatchingSampler:
@@ -43,9 +53,10 @@ class MatchingSampler:
     which costs at most twice the better of the two choices made in hindsight.
     MAP: maximum spanning tree of Gamma_k plus a super-root (Boruvka), oriented towards the
     super-root.
-    Probabilities: from K = M^-1, one dense block per graph. Graphs are bucketed by size class
-    and the blocks stored flat. log det comes from Cholesky; marginals and routing probabilities
-    are entries of K. The backward is dM = -K dK K + dlogdet K.
+    Full probabilities use K = M^-1, one dense block per graph. Graphs are bucketed by size
+    class. The log determinant comes from Cholesky, and marginals and routing use entries of K.
+    Ungated RLOO can request just the score term. Later conditional levels save Cholesky
+    factors for the log determinant's backward.
 
     Host synchronisations per level: one for the sizes; a few at each popping check (after
     rounds 1, 3, 7, 15, then every `check_every`, and when the switch is due); one per size
@@ -95,13 +106,22 @@ class MatchingSampler:
         return (f"MatchingSampler(gap={self.gap}, span={self.span}, rule={self.rule!r}, dtype={self.dtype}, "
                 f"check_every={self.check_every}, fallback={self.fallback})")
 
+    def repeat_top(self, cx: MuLefschetzComplex, scores: Callable[[int, PairingGraph], tuple[Tensor, Tensor]],
+                   copies: int) -> _RepeatedTop:
+        """Prepare the unconditional top level before the first pooling layer branches into copies."""
+        graph = PairingGraph.build(cx, cx.dim, rule=self.rule)
+        a, b = scores(cx.dim, graph)
+        return _RepeatedTop(graph.repeat(cx, copies), a, b, copies)
+
     def __call__(
         self,
         cx: MuLefschetzComplex,
         scores: Scores,
         mode: Literal["sample", "map"] = "sample",
-        probabilities: bool = True,
+        probabilities: ProbabilityRequest = True,
         generator: torch.Generator | None = None,
+        *,
+        _top: _RepeatedTop | None = None,
     ) -> MatchingSample:
         """Draw one matching per graph of the batch, top-down from level d to level 1.
 
@@ -111,32 +131,47 @@ class MatchingSampler:
             scores depend on the link's ends in Gamma_k, which depend on the higher levels.
         mode: "sample" (exact sample) or "map" (most probable forest at each level, given the
             ones above).
-        probabilities: compute log-probabilities, entropies and routing probabilities. Without
-            them, no linear algebra runs.
+        probabilities: True gives exact likelihoods, entropy, marginals and routing. False
+            only draws the matching. "rloo" returns the terms needed for ungated REINFORCE.
+            "rloo_entropy" also reports detached, exact conditional entropies.
         """
         if mode not in ("sample", "map"):
             raise ValueError(f"unknown mode {mode!r}")
+        if probabilities not in (True, False, "rloo", "rloo_entropy"):
+            raise ValueError(f"unknown probability request {probabilities!r}")
         graphs, parents, levels = {}, {}, {}
         available = None
         for k in range(cx.dim, 0, -1):
-            graph = PairingGraph.build(cx, k, available, self.rule)
-            if callable(scores):
-                node_score, link_score = scores(k, graph)
+            if _top is not None and k == cx.dim:
+                graph, node_score, link_score, shared_copies = _top
             else:
-                node_score, cell_score = scores[k]
-                link_score = cell_score[graph.links]
-            level = self.level(cx, graph, node_score, link_score, mode, probabilities, generator)
+                shared_copies = 1
+                graph = PairingGraph.build(cx, k, available, self.rule)
+                if callable(scores):
+                    node_score, link_score = scores(k, graph)
+                else:
+                    node_score, cell_score = scores[k]
+                    link_score = cell_score[graph.links]
+            level = self.level(cx, graph, node_score, link_score, mode, probabilities, generator,
+                               _shared_copies=shared_copies)
             graphs[k], parents[k], levels[k] = graph, level.parent, level
             if k >= 2:
                 available = ~used_links(graph, level.parent, cx.num_cells[k - 1])
         matching = MorseMatching(cx, graphs, parents)
         if not probabilities:
             return MatchingSample(matching, levels, None, None, None)
-        if not levels:
-            zeros = torch.zeros(cx.num_graphs, device=cx.device)
-            return MatchingSample(matching, levels, zeros, zeros, {0: torch.zeros(cx.num_cells[0], device=cx.device)})
-        log_prob = torch.stack([lv.log_prob for lv in levels.values()]).sum(0)
-        entropy = torch.stack([lv.entropy for lv in levels.values()]).sum(0)
+
+        def total(values):
+            return torch.stack(values).sum(0) if values else torch.zeros(cx.num_graphs, device=cx.device)
+
+        entropy = None if probabilities == "rloo" else total([lv.entropy for lv in levels.values()])
+        if probabilities in ("rloo", "rloo_entropy"):
+            term = total([lv.selected_score if lv.selected_score is not None else lv.log_prob for lv in levels.values()])
+            # Only a shared top score omits log Z. Keep it out of the public log_prob field.
+            copies = _top.copies if _top is not None and _top.copies > 1 else None
+            return MatchingSample(matching, levels, term if copies is None else None, entropy, None,
+                                  rloo_score=term, rloo_copies=copies)
+        log_prob = total([lv.log_prob for lv in levels.values()])
         log_routing = {j: log_prob.new_zeros(n) for j, n in enumerate(cx.num_cells)}
         for lv in levels.values():
             g = lv.graph
@@ -151,10 +186,15 @@ class MatchingSampler:
         node_score: Tensor,
         link_score: Tensor,
         mode: Literal["sample", "map"] = "sample",
-        probabilities: bool = True,
+        probabilities: ProbabilityRequest = True,
         generator: torch.Generator | None = None,
+        *,
+        _shared_copies: int = 1,
     ) -> ForestLevel:
-        """One level: node_score over the node cells (n_{node dim},), link_score over graph.links (L,)."""
+        """One level with scores over node cells and graph.links.
+
+        Internally, the repeated first level supplies scores over the original batch.
+        """
         g, device, B = graph, cx.device, cx.num_graphs
         mask = g.node_mask
         cell_graph = cx.graph[g.node_dim]
@@ -165,7 +205,7 @@ class MatchingSampler:
         n_max = int(host.max()) if B > 0 else 0
         parent = torch.full((g.num_nodes,), -1, dtype=torch.long, device=device)
         if N == 0:
-            return ForestLevel.empty(g, parent, count, node_score.dtype)
+            return ForestLevel.empty(g, parent, count, node_score.dtype, probabilities, _shared_copies)
 
         # compact node numbering: nodes in increasing cell order, hence grouped by graph
         csum = torch.cumsum(mask.long(), 0)
@@ -180,70 +220,102 @@ class MatchingSampler:
         e1 = torch.where(inter, compact[g.ends[:, 1].clamp(min=0)], N)  # N stands for the ground
         e1s = torch.where(inter, e1, e0)  # a safe index for gathers
 
-        a, b = self._condition(node_score[node_cell], link_score, node_graph, e0, e1s, B)
+        # Only the explicitly repeated top level has identical scores and topology.
+        # Elsewhere each draw has its own availability mask and conditional law.
+        S = _shared_copies
+        n, l, batch = N // S, L // S, B // S
+        base_graph, x, y, interior = node_graph[:n], e0[:l], e1s[:l], inter[:l]
+        a, b = self._condition(node_score[node_cell[:n]], link_score, base_graph, x, y, batch)
+        draw_a, draw_b = _repeat(a, S), _repeat(b, S)
 
         # options: node x picks its root option (x), or one of its links: N + l from end 0, N + L + l from end 1
         links = torch.arange(L, device=device)
         opt_target = torch.cat([nodes, e1, e0])
         opt_link = torch.cat([torch.full((N,), -1, dtype=torch.long, device=device), links, links])
-        logw = torch.cat([a, b, torch.where(inter, b, float("-inf"))])
+        logw = torch.cat([draw_a, draw_b, torch.where(inter, draw_b, float("-inf"))])
         if mode == "sample":
             opt_node = torch.cat([nodes, e0, torch.where(inter, e1, N)])  # N: a dump slot (ground links have one end)
-            choice, rounds = self._sample(opt_node, logw.detach(), opt_target, a.detach(), b.detach(), e0, e1, inter,
+            choice, rounds = self._sample(opt_node, logw.detach(), opt_target, draw_a.detach(), draw_b.detach(), e0, e1, inter,
                                           node_graph, host, host + host_links, N, n_max, generator)
         else:
-            choice, rounds = self._map(a.detach(), b.detach(), e0, e1, N, L, n_max), 0
+            choice, rounds = self._map(draw_a.detach(), draw_b.detach(), e0, e1, N, L, n_max), 0
         root = _follow(opt_target[choice], N, n_max)
         link_of = opt_link[choice]
         parent[node_cell] = link_of
+        level = ForestLevel(g, parent, node_cell, root, rounds, count)
         if not probabilities:
-            return ForestLevel(g, parent, node_cell, root, rounds, count)
+            return level
 
         out = node_score.dtype
-        blocks = _Blocks(count, host, node_graph)
+        selected = _per_graph(logw[choice], node_graph, B)
+        score_only = probabilities in ("rloo", "rloo_entropy")
+        omit_normalizer = score_only and S > 1
+        if omit_normalizer:
+            # RLOO advantages sum to zero over this group of S copies, graph by graph.
+            level.selected_score = selected.to(out)
+            if probabilities == "rloo":
+                return level
+
+        blocks = _Blocks(count[:batch], host[:batch], base_graph)
+        if omit_normalizer:  # the shared matrix is only needed for a detached diagnostic
+            a, b = a.detach(), b.detach()
         wa, wb = a.exp(), b.exp()
-        K, logdet = _Kernel.apply(blocks.matrix(wa, wb, e0, e1s, inter), blocks.buckets, B)
-        A = None if g.primal else blocks.absorption(K, wb, e0, ~inter)  # A[x] = P(walk from x ends on the ground)
+        M = blocks.matrix(wa, wb, x, y, interior)
+        if probabilities == "rloo":
+            logdet = _LogDet.apply(M, blocks.buckets, batch)
+            level.log_prob = (selected - logdet).to(out)
+            return level
 
-        kxx = K[blocks.diag]
-        root_prob = wa * kxx
-        k00, k11 = kxx[e0], kxx[e1s]
-        k01 = K[blocks.row[e0] + blocks.local[e1s]]
-        link_prob = wb * torch.where(inter, k00 + k11 - 2 * k01, k00)
-        link_graph = node_graph[e0]
-        log_prob = _per_graph(logw[choice], node_graph, B) - logdet
-        safe_b = torch.where(link_prob > 0, b, 0.0)  # avoids 0 * -inf
-        entropy = logdet - _per_graph(a * root_prob, node_graph, B) - _per_graph(safe_b * link_prob, link_graph, B)
-        expected_roots = _per_graph(root_prob, node_graph, B)
+        K, logdet = _Kernel.apply(M, blocks.buckets, batch)
+        if not omit_normalizer:
+            level.log_prob = (selected - _repeat(logdet, S)).to(out)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not score_only):
+            kxx = K[blocks.diag]
+            root_prob = wa * kxx
+            k00, k11 = kxx[x], kxx[y]
+            k01 = K[blocks.row[x] + blocks.local[y]]
+            dx, dy = k00 - k01, k11 - k01
+            link_prob = wb * torch.where(interior, k00 + k11 - 2 * k01, k00)
+            safe_b = torch.where(link_prob > 0, b, 0.0)  # avoids 0 * -inf
+            entropy = logdet - _per_graph(a * root_prob, base_graph, batch)
+            entropy = entropy - _per_graph(safe_b * link_prob, base_graph[x], batch)
+            level.entropy = _repeat(entropy.to(out), S)
+        if score_only:
+            return level
 
-        # routing of nodes: P(root(x) = r) = e^a(r) K[x, r]; P(x in an o-tree) = A[x]
-        grounded = root == N
-        r = torch.where(grounded, nodes, root)
+        level.expected_roots = _repeat(_per_graph(root_prob, base_graph, batch).to(out), S)
+        level.root_prob = _repeat(root_prob.to(out), S)
+        level.link_prob = _repeat(link_prob.to(out), S)
+
+        # Index one kernel per original graph. Roots and used links depend on the draw.
+        # Root indices are global on the repeated batch; N is the ground sentinel.
+        offset = torch.arange(S, device=device)[:, None] * n
+        roots = root.view(S, n)
+        grounded = roots == N
+        r = torch.where(grounded, nodes[:n], roots - offset)
         q_node = wa[r] * K[blocks.row + blocks.local[r]]
+        A = None if g.primal else blocks.absorption(K, wb, x, ~interior)
         if A is not None:
             q_node = torch.where(grounded, A[blocks.vpos], q_node)
 
-        # routing of links: unused; or used with its tree rooted at r (or on the ground). With x, y its ends,
-        # P(used, root r) = e^b e^a(r) [K[y, r] (K[x, x] - K[x, y]) + K[x, r] (K[y, y] - K[x, y])]
+        # An unused link has probability 1 - P(used). A used link routes to its
+        # sampled root or the ground; both endpoint indices live in the shared block.
         child = torch.full((L + 1,), N, dtype=torch.long, device=device)
         child = child.scatter_(0, torch.where(link_of >= 0, link_of, L), nodes)[:L]
-        used = child < N
-        tree_root = root[torch.where(used, child, e0)]
+        tree_root = root[torch.where(child < N, child, e0)].view(S, l)
+        used = (child < N).view(S, l)
         in_tree = used & (tree_root < N)
-        rs = torch.where(in_tree, tree_root, e0)
-        dx, dy = k00 - k01, k11 - k01
-        q_used = wb * wa[rs] * (K[blocks.row[e1s] + blocks.local[rs]] * dx + K[blocks.row[e0] + blocks.local[rs]] * dy)
+        rs = torch.where(in_tree, tree_root - offset, x)
+        q_used = wb * wa[rs] * (K[blocks.row[y] + blocks.local[rs]] * dx + K[blocks.row[x] + blocks.local[rs]] * dy)
         if A is not None:
-            ax, ay = A[blocks.vpos[e0]], A[blocks.vpos[e1s]]
+            ax, ay = A[blocks.vpos[x]], A[blocks.vpos[y]]
             q_used = torch.where(in_tree, q_used, wb * (ay * dx + ax * dy))
-        q_used = torch.where(inter, q_used, link_prob)  # a used ground link always sends its tree to the ground
+        q_used = torch.where(interior, q_used, link_prob)
         q_link = torch.where(used, q_used, 1 - link_prob)
         tiny = torch.finfo(self.dtype).tiny
-        return ForestLevel(
-            g, parent, node_cell, root, rounds, count,
-            log_prob.to(out), entropy.to(out), expected_roots.to(out), root_prob.to(out), link_prob.to(out),
-            q_node.clamp(min=tiny).log().to(out), q_link.clamp(min=tiny).log().to(out),
-        )
+        level.log_q_node = q_node.flatten().clamp(min=tiny).log().to(out)
+        level.log_q_link = q_link.flatten().clamp(min=tiny).log().to(out)
+        return level
 
     def _condition(self, a: Tensor, b: Tensor, node_graph: Tensor, e0: Tensor, e1s: Tensor, B: int):
         a, b = a.to(self.dtype), b.to(self.dtype)
@@ -451,6 +523,7 @@ class ForestLevel:
         rounds:         cycle-popping rounds (0 for MAP).
         num_nodes:      (num_graphs,) nodes per graph.
         log_prob:       (num_graphs,) log P(F_k | higher levels).
+        selected_score: sum of selected conditioned scores when RLOO cancels the shared log Z.
         entropy:        (num_graphs,) H(F_k | higher levels).
         expected_roots: (num_graphs,) expected number of roots, i.e. of critical node cells.
         root_prob:      (N,) P(x is a root).
@@ -462,7 +535,7 @@ class ForestLevel:
     """
 
     __slots__ = ("graph", "parent", "node_cell", "root", "rounds", "num_nodes", "log_prob", "entropy",
-                 "expected_roots", "root_prob", "link_prob", "log_q_node", "log_q_link")
+                 "expected_roots", "root_prob", "link_prob", "log_q_node", "log_q_link", "selected_score")
 
     def __init__(self, graph, parent, node_cell, root, rounds, num_nodes, log_prob=None, entropy=None,
                  expected_roots=None, root_prob=None, link_prob=None, log_q_node=None, log_q_link=None) -> None:
@@ -473,6 +546,7 @@ class ForestLevel:
         self.rounds = int(rounds)
         self.num_nodes = num_nodes
         self.log_prob = log_prob
+        self.selected_score = None
         self.entropy = entropy
         self.expected_roots = expected_roots
         self.root_prob = root_prob
@@ -481,10 +555,20 @@ class ForestLevel:
         self.log_q_link = log_q_link
 
     @classmethod
-    def empty(cls, graph: PairingGraph, parent: Tensor, count: Tensor, dtype: torch.dtype) -> ForestLevel:
+    def empty(cls, graph: PairingGraph, parent: Tensor, count: Tensor, dtype: torch.dtype,
+              probabilities: ProbabilityRequest = True, shared_copies: int = 1) -> ForestLevel:
         device = parent.device
         none = torch.zeros(0, dtype=torch.long, device=device)
         zeros = torch.zeros(count.shape[0], dtype=dtype, device=device)
+        if probabilities in ("rloo", "rloo_entropy"):
+            level = cls(graph, parent, none, none, 0, count)
+            if shared_copies > 1:
+                level.selected_score = zeros
+            else:
+                level.log_prob = zeros
+            if probabilities == "rloo_entropy":
+                level.entropy = zeros
+            return level
         nothing = torch.zeros(0, dtype=dtype, device=device)
         return cls(graph, parent, none, none, 0, count, zeros, zeros, zeros, nothing,
                    torch.zeros(graph.num_links, dtype=dtype, device=device), nothing,
@@ -502,7 +586,9 @@ class MatchingSample:
         matching:    the MorseMatching.
         levels:      {k: ForestLevel}.
         log_prob:    (num_graphs,) log-probability of the matching: the sum of the level
-                     conditionals. None without probabilities.
+                     conditionals. None if a normalizer was omitted.
+        rloo_score:  score-function term on the RLOO-only path. If the common top normalizer
+                     was omitted it requires leave-one-out advantages over the original rloo_copies.
         entropy:     (num_graphs,) sum of the level entropies, each conditional on the sampled
                      higher levels. None without probabilities.
         log_routing: {j: (n_j,)} log-probability of each j-cell's routing event, summed over the
@@ -512,14 +598,16 @@ class MatchingSample:
                      None without probabilities.
     """
 
-    __slots__ = ("matching", "levels", "log_prob", "entropy", "log_routing")
+    __slots__ = ("matching", "levels", "log_prob", "entropy", "log_routing", "rloo_score", "rloo_copies")
 
-    def __init__(self, matching, levels, log_prob, entropy, log_routing) -> None:
+    def __init__(self, matching, levels, log_prob, entropy, log_routing, *, rloo_score=None, rloo_copies=None) -> None:
         self.matching = matching
         self.levels = levels
         self.log_prob = log_prob
         self.entropy = entropy
         self.log_routing = log_routing
+        self.rloo_score = rloo_score
+        self.rloo_copies = rloo_copies
 
     def __repr__(self) -> str:
         rounds = {k: lv.rounds for k, lv in self.levels.items()}
@@ -590,6 +678,37 @@ class _Blocks:
         return torch.cat(parts + [g.new_zeros(1)])
 
 
+def _cholesky_logdet(matrix: Tensor) -> tuple[Tensor, Tensor]:
+    chol, _ = torch.linalg.cholesky_ex(matrix)
+    return chol, 2 * chol.diagonal(dim1=1, dim2=2).log().sum(1)
+
+
+class _LogDet(torch.autograd.Function):
+    """Only log det M. Save Cholesky factors; form dlogdet * M^-T directly in backward."""
+
+    @staticmethod
+    def forward(ctx, M: Tensor, buckets: list, num_graphs: int):
+        logdet = M.new_zeros(num_graphs)
+        factors = []
+        for s, n, m0, _, members, _ in buckets:
+            factor, values = _cholesky_logdet(M[m0:m0 + n * s * s].view(n, s, s))
+            logdet[members] = values
+            factors.append(factor)
+        ctx.buckets, ctx.numel = buckets, M.numel()
+        ctx.save_for_backward(*factors)
+        return logdet
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, dlogdet: Tensor):
+        dM = dlogdet.new_zeros(ctx.numel)
+        for factor, (s, n, m0, _, members, _) in zip(ctx.saved_tensors, ctx.buckets):
+            grad = dM[m0:m0 + n * s * s].view(n, s, s)
+            torch.cholesky_inverse(factor, out=grad)
+            grad.mul_(dlogdet[members, None, None])
+        return dM, None, None
+
+
 class _Kernel(torch.autograd.Function):
     """K = M^-1 and log det M for every block of the flat M. Backward: dM = -K dK K + dlogdet K
     (K is symmetric)."""
@@ -599,9 +718,9 @@ class _Kernel(torch.autograd.Function):
         K = torch.zeros_like(M)
         logdet = M.new_zeros(num_graphs)
         for s, n, m0, _, members, _ in buckets:
-            chol, _ = torch.linalg.cholesky_ex(M[m0:m0 + n * s * s].view(n, s, s))
+            chol, values = _cholesky_logdet(M[m0:m0 + n * s * s].view(n, s, s))
             torch.cholesky_inverse(chol, out=K[m0:m0 + n * s * s].view(n, s, s))
-            logdet[members] = 2 * chol.diagonal(dim1=1, dim2=2).log().sum(1)
+            logdet[members] = values
         ctx.buckets = buckets
         ctx.save_for_backward(K)
         ctx.set_materialize_grads(False)
@@ -676,6 +795,10 @@ def _boruvka(u: Tensor, v: Tensor, w: Tensor, N: int, n_max: int) -> Tensor:
         comp = parent[comp]
         chosen[torch.where(has, pick, E)] = True
     return chosen[:E]
+
+
+def _repeat(values: Tensor, copies: int) -> Tensor:
+    return values.repeat(copies) if copies > 1 else values
 
 
 def _per_graph(values: Tensor, graph: Tensor, num_graphs: int) -> Tensor:
