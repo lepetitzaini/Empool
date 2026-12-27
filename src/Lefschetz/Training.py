@@ -486,7 +486,7 @@ def resolve_device(name: str) -> torch.device:
     if device.type == "cuda" and not torch.cuda.is_available():
         build = "a CPU-only build" if torch.version.cuda is None else f"built for CUDA {torch.version.cuda}"
         raise RuntimeError(f"device={name!r} but torch {torch.__version__} is {build} or sees no GPU. "
-                           "Reinstall torch with --torch-backend=cuXXX (see nvidia-smi), or use device=cpu.")
+                           "Check nvidia-smi and the uv CUDA setup in README.md, or use device=cpu.")
     return device
 
 

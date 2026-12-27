@@ -1,11 +1,14 @@
 # Testing Empool
 
-From the repository root, install the test extra in an environment with the PyTorch build for your device.
+From the repository root, run the locked CPU suite with [uv](https://docs.astral.sh/uv/).
 
-```bash
-python -m pip install -e '.[test]'
-python -m pytest -ra
+```sh
+uv run --locked --extra cpu --extra test python -m pytest -ra
 ```
+
+For GPU tests, replace `--extra cpu` with `--extra cuda` on a machine with a
+compatible NVIDIA driver. If you already synced a profile including the test
+extra, use `uv run --no-sync python -m pytest -ra` to keep that environment.
 
 The tests generate small complexes and a local MANTRA-format fixture. Training, caching and checkpoint tests use temporary directories. No benchmark datasets are downloaded.
 
@@ -23,4 +26,4 @@ The sampler tests also compare analytic gradients with differentiation of the en
 
 GitHub Actions builds and installs the wheel on Python 3.10 and 3.12 using CPU PyTorch 2.9.1. Pushes, pull requests and manual runs execute the suite. Each matrix job uploads JUnit results and a coverage XML report with branch measurements. The successful Python 3.12 job also makes its wheel available as a workflow artifact.
 
-To collect coverage locally, run `python -m pytest --cov=Lefschetz --cov-branch --cov-report=term-missing`.
+After syncing the test extra, collect coverage with `uv run --no-sync python -m pytest --cov=Lefschetz --cov-branch --cov-report=term-missing`.

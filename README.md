@@ -1,0 +1,73 @@
+# Empool
+
+Empool learns stochastic Morse reductions of cell complexes. The Python package
+in this checkout is named `Lefschetz`.
+
+## First run
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run
+this command from the repository root. CI uses uv 0.13.15.
+
+```sh
+uv run --locked --extra cpu python scripts/smoke.py
+```
+
+uv finds or downloads Python 3.12, creates `.venv`, installs the locked CPU
+dependencies and runs the model. The initial setup needs internet access.
+The smoke test trains on synthetic 1D, 2D and 3D inputs and checks gradients,
+matchings and integral homology after two reductions. Look for three
+`H_Z OK` lines and a final `PASS`. Loss values can vary. No dataset download
+or GPU is needed.
+
+## Choose an environment
+
+Pick one of the following commands. Both include tests and the optional
+PyTorch Geometric and OGB loaders for ZINC, molhiv and Peptides. Omit
+`--extra data` when working only with MANTRA or synthetic examples.
+
+```sh
+# CPU
+uv sync --locked --extra cpu --extra data --extra test
+
+# NVIDIA GPU on Linux or Windows x86-64
+uv sync --locked --extra cuda --extra data --extra test
+```
+
+The reference build uses PyTorch 2.9.1. The CUDA build bundles the CUDA 12.6
+runtime and requires a compatible NVIDIA driver. Check the driver with
+`nvidia-smi` before training. Run `uv run --no-sync python scripts/smoke.py --device cuda`
+to verify the GPU. A requested CUDA run fails if no GPU is visible.
+
+Use exactly one of `cpu` and `cuda`. A bare `uv sync` can select the much
+larger default PyPI build on Linux. After syncing, use `uv run --no-sync` to
+keep the selected build and extras. Repeat the sync after changing profiles
+or pulling an updated lockfile. No shell activation is required.
+
+## Tests and training
+
+After syncing the desired environment, run the [test suite](tests/README.md).
+
+```sh
+uv run --no-sync python -m pytest -ra
+```
+
+To run a short training job with the molecular loaders installed, prepare the
+dataset once and use a separate output directory for the trial.
+
+```sh
+uv run --no-sync python scripts/prepare_data.py configs/molhiv.yaml
+uv run --no-sync python scripts/train.py configs/molhiv.yaml device=cuda epochs=2 batch_size=8 eval_batch_size=8 out=runs/trial
+```
+
+For CPU training, change `device=cuda` to `device=cpu`. Training resumes a
+matching checkpoint by default. Dataset preparation needs internet access
+on the first run and caches files under `data/`. For a cluster, prepare the
+data and sync the environment once on a compatible machine with shared
+storage. Run jobs from the same checkout with `uv run --no-sync` and the
+prepared cache. Recreate the environment on a new machine from `uv.lock`.
+
+## Development
+
+Run `uv lock` after editing dependencies. Commit `pyproject.toml` and
+`uv.lock` together. Check consistency with `uv lock --check`. Build the
+wheel with `uv build --wheel`. CI tests the wheel on Python 3.10 and 3.12.
