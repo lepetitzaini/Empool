@@ -32,13 +32,16 @@ class MorseMatching:
     complex's device, without host synchronisation (except counts and pairs).
     """
 
-    __slots__ = ("complex", "graphs", "parents", "_root", "_flip", "_critical")
+    __slots__ = ("complex", "graphs", "parents", "_root", "_flip", "_critical", "_used")
 
     def __init__(
         self,
         complex: MuLefschetzComplex,
         graphs: Mapping[int, PairingGraph],
         parents: Mapping[int, Tensor],
+        *,
+        _trees_by_level: Mapping[int, tuple[Tensor, Tensor]] | None = None,
+        _used: Mapping[int, Tensor] | None = None,
     ) -> None:
         levels = set(range(1, complex.dim + 1))
         if set(graphs) != levels or set(parents) != levels:
@@ -46,8 +49,12 @@ class MorseMatching:
         self.complex = complex
         self.graphs = dict(graphs)
         self.parents = dict(parents)
-        self._root: dict[int, Tensor] = {}
-        self._flip: dict[int, Tensor] = {}
+        # Sampling already traces the chosen arrows and marks used dual links.
+        # Manually constructed matchings populate the same caches lazily.
+        trees = _trees_by_level or {}
+        self._root = {k: root for k, (root, _) in trees.items()}
+        self._flip = {k: flip for k, (_, flip) in trees.items()}
+        self._used = dict(_used or {})
         self._critical: dict[int, Tensor] | None = None
 
     @property
@@ -91,7 +98,7 @@ class MorseMatching:
         left, right = g.signs(self.complex).unbind(dim=1)
         step = has_parent & (left == right)[link]
 
-        jump = torch.cat([jump, jump.new_tensor([ground])])
+        jump = torch.cat([jump, jump.new_full((1,), ground)])
         acc = torch.cat([step, step.new_zeros(1)])
         for _ in range(max(1, n.bit_length())):
             acc = acc ^ acc[jump]
@@ -105,20 +112,26 @@ class MorseMatching:
     def used_links(self, k: int) -> Tensor:
         """(num_cells[link_dim],) bool: the links of Gamma_{k-1} used by the forest
         (including ground links), i.e. the link cells matched at level k."""
-        g = self.graphs[k]
-        return used_links(g, self.parents[k], self.complex.num_cells[g.link_dim])
+        if k not in self._used:
+            g = self.graphs[k]
+            self._used[k] = used_links(g, self.parents[k], self.complex.num_cells[g.link_dim])
+        return self._used[k]
 
     def critical(self, j: int) -> Tensor:
         """(num_cells[j],) bool: the j-cells left unmatched by every level."""
         if self._critical is None:
-            matched = {
-                j: torch.zeros(n, dtype=torch.bool, device=self.complex.device)
-                for j, n in enumerate(self.complex.num_cells)
-            }
-            for k, g in self.graphs.items():
-                matched[g.node_dim] |= g.node_mask & (self.parents[k] >= 0)
-                matched[g.link_dim] |= self.used_links(k)
-            self._critical = {j: ~m for j, m in matched.items()}
+            if self.dim == 0:
+                self._critical = {0: torch.ones_like(self.complex.graph[0], dtype=torch.bool)}
+            else:
+                # In a top-down matching, node_mask already excludes cells
+                # used as links above. Only 1-cells can serve as links at
+                # both adjacent levels and never appear as forest nodes.
+                self._critical = {g.node_dim: g.node_mask & (self.parents[k] < 0)
+                                  for k, g in self.graphs.items()}
+                edges = ~self.used_links(1)
+                if self.dim >= 2:
+                    edges &= ~self.used_links(2)
+                self._critical[1] = edges
         return self._critical[j]
 
     def num_critical(self) -> list[int]:

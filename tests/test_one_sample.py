@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from Lefschetz import MatchingSampler, one_sample_loss, simplicial_complex
+from Lefschetz.MatchingSampler import _follow
 from Lefschetz.OneSample import score_difference
 from Lefschetz.Training import Config
 
@@ -15,9 +16,12 @@ def test_paired_draw_joint_law():
     count = 8192
     nodes = torch.arange(2 * count)
     host = torch.full((count,), 2)
-    main, aux, root, aux_root, _ = MatchingSampler()._paired_draw(
-        nodes.repeat(2), torch.zeros(4 * count), torch.cat([nodes, nodes ^ 1]),
+    target = torch.cat([nodes, nodes ^ 1])
+    main, aux, _ = MatchingSampler()._paired_draw(
+        nodes.repeat(2), torch.zeros(4 * count), target,
         nodes // 2, host, 2, torch.Generator().manual_seed(123))
+
+    root, _, aux_root = _follow(target[main], 2, auxiliary=target[aux])
 
     def state(choice, roots):
         use_link = choice >= nodes.numel()
@@ -40,7 +44,7 @@ def test_only_main_controls_next_graph(method, monkeypatch):
     def paired(node, logw, target, node_graph, host, n_max, generator):
         if node_graph.numel() == 1:
             # Main uses the first ground link, auxiliary keeps the face critical.
-            return (torch.tensor([1]), torch.tensor([0]), torch.tensor([1]), torch.tensor([0]), 1)
+            return torch.tensor([1]), torch.tensor([0]), 1
         assert logw.numel() == 3 + 2 * 2
         return draw(node, logw, target, node_graph, host, n_max, generator)
 

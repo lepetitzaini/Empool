@@ -165,6 +165,7 @@ class MatchingSampler:
         if probabilities not in (True, False, "rloo", "rloo_entropy", "rb", "mc"):
             raise ValueError(f"unknown probability request {probabilities!r}")
         graphs, parents, levels = {}, {}, {}
+        trees, used = {}, {}
         available = None
         for k in range(cx.dim, 0, -1):
             if _top is not None and k == cx.dim:
@@ -178,11 +179,12 @@ class MatchingSampler:
                     node_score, cell_score = scores[k]
                     link_score = cell_score[graph.links]
             level = self.level(cx, graph, node_score, link_score, mode, probabilities, generator,
-                               _shared_copies=shared_copies)
+                               _shared_copies=shared_copies, _trees=trees)
             graphs[k], parents[k], levels[k] = graph, level.parent, level
             if k >= 2:
-                available = ~used_links(graph, level.parent, cx.num_cells[k - 1])
-        matching = MorseMatching(cx, graphs, parents)
+                used[k] = used_links(graph, level.parent, cx.num_cells[k - 1])
+                available = ~used[k]
+        matching = MorseMatching(cx, graphs, parents, _trees_by_level=trees, _used=used)
         if not probabilities:
             return MatchingSample(matching, levels, None, None, None)
 
@@ -218,6 +220,7 @@ class MatchingSampler:
         generator: torch.Generator | None = None,
         *,
         _shared_copies: int = 1,
+        _trees: dict[int, tuple[Tensor, Tensor]] | None = None,
     ) -> ForestLevel:
         """One level with scores over node cells and graph.links.
 
@@ -238,21 +241,26 @@ class MatchingSampler:
             host = count.cpu()
         N = int(host.sum())
         n_max = int(host.max()) if B > 0 else 0
-        parent = torch.full((g.num_nodes,), -1, dtype=torch.long, device=device)
         if N == 0:
+            parent = cell_graph.new_full((g.num_nodes,), -1)
             return ForestLevel.empty(g, parent, count, node_score.dtype, probabilities, _shared_copies)
 
         # compact node numbering: nodes in increasing cell order, hence grouped by graph
-        csum = torch.cumsum(mask.long(), 0)
         nodes = torch.arange(N, device=device)
-        node_cell = torch.empty(N + 1, dtype=torch.long, device=device)
-        node_cell = node_cell.scatter_(0, torch.where(mask, csum - 1, N), torch.arange(g.num_nodes, device=device))[:N]
-        node_graph = cell_graph[node_cell]
-        compact = torch.where(mask, csum - 1, -1)
         L = g.num_links
-        e0 = compact[g.ends[:, 0]]
         inter = g.ends[:, 1] >= 0
-        e1 = torch.where(inter, compact[g.ends[:, 1].clamp(min=0)], N)  # N stands for the ground
+        if N == g.num_nodes:  # always true at the primal and top levels
+            node_cell, node_graph = nodes, cell_graph
+            e0, e1 = g.ends.unbind(1)
+        else:
+            compact = torch.where(mask, mask.cumsum(0) - 1, N)
+            node_cell = nodes.new_empty(N + 1)
+            node_cell.scatter_(0, compact, torch.arange(g.num_nodes, device=device))
+            node_cell = node_cell[:N]
+            node_graph = cell_graph[node_cell]
+            e0 = compact[g.ends[:, 0]]
+            e1 = compact[g.ends[:, 1].clamp(min=0)]
+        e1 = torch.where(inter, e1, N)  # N stands for the ground
         e1s = torch.where(inter, e1, e0)  # a safe index for gathers
 
         # Only the explicitly repeated top level has identical scores and topology.
@@ -271,28 +279,45 @@ class MatchingSampler:
         split = self.block_layout == "component" or (
             self.block_layout == "auto" and (1 < g.level < cx.dim or n_max >= 64)
         )
+        auxiliary = None
         if mode == "sample":
-            opt_node = torch.cat([nodes, e0, torch.where(inter, e1, N)])  # N: a dump slot (ground links have one end)
+            opt_node = torch.cat([nodes, e0, torch.where(inter, e1, N)])  # N: dump slot
             if paired:
-                # Only the main parent pointers reach the availability mask,
-                # the Morse reduction and all later blocks.
-                choice, auxiliary, root, aux_root, rounds = self._paired_draw(
+                choice, auxiliary, rounds = self._paired_draw(
                     opt_node, logw.detach(), opt_target, node_graph, host, n_max, generator)
-                parent[node_cell] = opt_link[choice]
-                level = ForestLevel(g, parent, node_cell, root, rounds, count)
-                level.score_delta = score_difference(
-                    logw, choice, auxiliary, aux_root if probabilities == "rb" else None,
-                    node_graph, B).to(node_score.dtype)
-                return level
-            fallback = (host + host_links, draw_a.detach(), draw_b.detach(), e0, e1, inter, split) if use_fallback else None
-            choice, rounds = self._sample(opt_node, logw.detach(), opt_target, node_graph, host, n_max,
-                                          generator, fallback)
+            else:
+                fallback = (host + host_links, draw_a.detach(), draw_b.detach(), e0, e1, inter, split) if use_fallback else None
+                choice, rounds = self._sample(opt_node, logw.detach(), opt_target, node_graph, host, n_max,
+                                              generator, fallback)
         else:
             choice, rounds = self._map(draw_a.detach(), draw_b.detach(), e0, e1, N, L, n_max), 0
-        root = _follow(opt_target[choice], N, n_max)
+
         link_of = opt_link[choice]
-        parent[node_cell] = link_of
+        if N == g.num_nodes:
+            parent = link_of
+        else:
+            parent = link_of.new_full((g.num_nodes,), -1)
+            parent[node_cell] = link_of
+        # Only main arrows need orientations. MC uses auxiliary choices directly.
+        flip = None
+        if _trees is not None and L:
+            # A unit pivot reverses the basis for equal endpoint signs.
+            # The fictitious endpoint of a ground link has sign zero.
+            left, right = g.signs(cx).unbind(1)
+            flip = (link_of >= 0) & (left == right)[link_of.clamp_min(0)]
+        if L:
+            aux_step = opt_target[auxiliary] if probabilities == "rb" else None
+            root, flip, aux_root = _follow(opt_target[choice], n_max, flip, aux_step)
+            if _trees is not None:
+                _trees[g.level] = _cell_trees(g, node_cell, root, flip)
+        else:
+            root = nodes
+            aux_root = nodes if probabilities == "rb" else None
+
         level = ForestLevel(g, parent, node_cell, root, rounds, count)
+        if paired:
+            level.score_delta = score_difference(logw, choice, auxiliary, aux_root, node_graph, B).to(node_score.dtype)
+            return level
         if not probabilities:
             return level
 
@@ -390,7 +415,7 @@ class MatchingSampler:
         n, options = node_graph.numel(), logw.numel()
         if options == n:  # isolated vertices only
             nodes = torch.arange(n, device=node.device)
-            return nodes, nodes, nodes, nodes, 0
+            return nodes, nodes, 0
 
         def double_index(index):
             return torch.cat([torch.where(index == n, 2 * n, index), index + n])
@@ -399,8 +424,7 @@ class MatchingSampler:
         graph_ids = torch.cat([node_graph, node_graph + host.numel()])
         both, rounds = self._sample(double_index(node), logw.repeat(2), targets,
                                     graph_ids, host.repeat(2), n_max, generator)
-        roots = _follow(targets[both], 2 * n, n_max)
-        return (both[:n], both[n:] - options, roots[:n].clamp_max(n), roots[n:] - n, rounds)
+        return both[:n], both[n:] - options, rounds
 
     def _sample(self, opt_node, logw, opt_target, node_graph, host, n_max: int, generator, fallback=None):
         """Parallel cycle popping with an optional chain-rule fallback for stragglers.
@@ -972,12 +996,41 @@ class _ArrowDraw:
         return self.choice[:-1]
 
 
-def _follow(step: Tensor, N: int, n_max: int) -> Tensor:
-    """End of every path in a cycle-free functional graph: roots are fixed points, N is the ground."""
-    end = torch.cat([step, step.new_full((1,), N)])
-    for _ in range(max(1, n_max.bit_length())):
-        end = end[end]
-    return end[:N]
+def _follow(step: Tensor, n_max: int, flip: Tensor | None = None, auxiliary: Tensor | None = None):
+    """Trace both forests in one pass, accumulating signs on the main forest only.
+
+    Each forest has its own fixed ground. The longest path, including a last
+    step to ground, has at most n_max arrows even in a disjoint batch.
+    """
+    n = step.numel()
+    parts = [step, step.new_full((1,), n)]
+    if auxiliary is not None:
+        parts.extend((auxiliary + (n + 1), step.new_full((1,), 2 * n + 1)))
+    jump = torch.cat(parts)
+    if flip is not None:
+        flip = torch.cat([flip, flip.new_zeros(1)])
+    for _ in range((n_max - 1).bit_length()):
+        if flip is not None:
+            flip = flip ^ flip.index_select(0, jump[:n + 1])
+        jump = jump.index_select(0, jump)
+    aux_root = jump[n + 1:-1] - (n + 1) if auxiliary is not None else None
+    # ForestLevel keeps the main roots for the whole batch. Avoid retaining
+    # the auxiliary half of the joint pointer buffer along with them.
+    root = jump[:n] if auxiliary is None else jump[:n].clone()
+    return root, flip[:n] if flip is not None else None, aux_root
+
+
+def _cell_trees(graph: PairingGraph, cells: Tensor, root: Tensor, flip: Tensor):
+    """Translate compact roots back to full cell IDs. Outside and unavailable cells use -1."""
+    n = cells.numel()
+    if n == graph.num_nodes:
+        return (root if graph.primal else torch.where(root == n, -1, root)), flip
+    labels = torch.cat([cells, cells.new_full((1,), -1)])
+    roots = cells.new_full((graph.num_nodes,), -1)
+    signs = flip.new_zeros(graph.num_nodes)
+    roots[cells] = labels[root]
+    signs[cells] = flip
+    return roots, signs
 
 
 def _boruvka(u: Tensor, v: Tensor, w: Tensor, N: int, n_max: int) -> Tensor:

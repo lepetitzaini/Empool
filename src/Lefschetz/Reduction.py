@@ -6,7 +6,7 @@ import torch
 from torch import Tensor
 
 from .MorseMatching import MorseMatching
-from .MuLefschetzComplex import MuLefschetzComplex, gather_rows, vertex_pairs
+from .MuLefschetzComplex import MuLefschetzComplex
 
 
 class Reduction:
@@ -66,7 +66,17 @@ def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -
     to the critical cells. Support is used only for feature routing.
     """
     cx, d = matching.complex, matching.dim
-    counts = matching.num_critical()
+    # Count grounded pairs in the same host transfer as the critical sizes.
+    # Each pair contributes one outside cell to each of its two dimensions.
+    totals = [matching.critical(j).sum() for j in range(d + 1)]
+    totals.extend(((matching.root(k) < 0) & matching.graphs[k].node_mask).sum()
+                  for k in range(2, d + 1))
+    sizes = torch.stack(totals).tolist()
+    counts = sizes[:d + 1]
+    outside = [0] * (d + 1)
+    for k, pairs in enumerate(sizes[d + 1:], start=2):
+        outside[k] += pairs
+        outside[k - 1] += pairs
     offset = [0]
     for c in counts:
         offset.append(offset[-1] + c)
@@ -77,21 +87,31 @@ def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -
         new_id[j] = torch.where(critical, critical.cumsum(0) - 1, -1)
     graph = {j: _compact(cx.graph[j], new_id[j], counts[j]) for j in range(d + 1)}
 
+    sink = new_id[0][matching.root(1)] if d else new_id[0]
     index, plus, minus = {}, {}, {}
     for k in range(1, d + 1):
-        index[k], plus[k], minus[k] = _transport(matching, new_id, counts, k)
-    target, o_tree = _targets(matching, new_id, offset)
-    sink = new_id[0][matching.root(1)] if d else new_id[0]
+        index[k], plus[k], minus[k] = _transport(matching, new_id, counts, k, sink)
+    target = _targets(matching, new_id, offset, sink)
     vertex_index = {k: _pooled_support(cx, k, new_id[k], target, offset, sink) for k in range(2, d + 1)}
     reduced = MuLefschetzComplex(counts, index, plus, minus, graph, cx.num_graphs, vertex_index=vertex_index)
-    split = {j: _split(cx, j, o_tree[j], sink, counts[0], weight_dtype) for j in range(d + 1)}
+    # Primal graphs and closed forests need no outside routing at all.
+    empty = sink.new_empty(0)
+    no_split = (empty, empty, empty.new_empty(0, dtype=weight_dtype))
+    split = {}
+    for j, n in enumerate(outside):
+        if n:
+            # Every noncritical cell with no direct destination is in an o-tree.
+            mask = (new_id[j] < 0) & (target[j] == offset[-1])
+            split[j] = _split(cx, j, mask, sink, counts[0], n, weight_dtype)
+        else:
+            split[j] = no_split
     return Reduction(reduced, matching, new_id, offset, target, split)
 
 
 # ---------------------------------------------------------------- transport
 
 
-def _transport(matching: MorseMatching, new_id: dict, counts: list[int], k: int):
+def _transport(matching: MorseMatching, new_id: dict, counts: list[int], k: int, sink: Tensor):
     """Block k of the reduced complex (notes, Section 2.4).
 
     At level 1, critical edges keep their row and each vertex column moves to its
@@ -108,7 +128,7 @@ def _transport(matching: MorseMatching, new_id: dict, counts: list[int], k: int)
     plus, minus = cx.mu_plus[k], cx.mu_minus[k]
     if k == 1:
         r = new_id[1][rows]
-        c = new_id[0][matching.root(1)[cols]]
+        c = sink[cols]
         flip = matching.flip(1)[cols]
     else:
         root = matching.root(k)[rows]
@@ -132,11 +152,11 @@ def _coalesce_kept(r, c, plus, minus, keep, num_rows: int, num_cols: int):
         return torch.zeros((2, 0), dtype=torch.long, device=device), empty, empty
     sentinel = num_rows * num_cols
     key = torch.where(keep, r * num_cols + c, sentinel)
-    key = torch.cat([key, key.new_full((1,), sentinel)])
-    plus = torch.cat([plus, plus.new_zeros(1)])
-    minus = torch.cat([minus, minus.new_zeros(1)])
     key, perm = torch.sort(key)
+    # Append after sorting. The sentinel needs no dummy signed counts.
+    key = torch.cat([key, key.new_full((1,), sentinel)])
     unique, group = torch.unique_consecutive(key, return_inverse=True)
+    group = group[:-1]
     n = unique.shape[0]
     p = torch.zeros(n, dtype=torch.long, device=device).index_add_(0, group, plus[perm])
     m = torch.zeros(n, dtype=torch.long, device=device).index_add_(0, group, minus[perm])
@@ -154,40 +174,30 @@ def _compact(values: Tensor, new_id: Tensor, count: int) -> Tensor:
 # ---------------------------------------------------------------- routing
 
 
-def _targets(matching: MorseMatching, new_id: dict, offset: list[int]):
-    """Absorbing cell of every tree member, and masks of the o-tree cells. Sync-free."""
-    cx, d = matching.complex, matching.dim
-    dump, device = offset[-1], cx.device
-    target = {j: torch.full((n,), dump, dtype=torch.long, device=device) for j, n in enumerate(cx.num_cells)}
-    o_tree = {j: torch.zeros(n, dtype=torch.bool, device=device) for j, n in enumerate(cx.num_cells)}
-    for k in range(1, d + 1):
+def _targets(matching: MorseMatching, new_id: dict, offset: list[int], sink: Tensor):
+    """Write a destination for each absorbed cell, leaving all others at dump."""
+    cx, dump = matching.complex, offset[-1]
+    # A spare row absorbs masked scatter writes. A cell can be matched at
+    # only one level, so earlier destinations survive later writes.
+    buffers = {j: sink.new_full((n + 1,), dump) for j, n in enumerate(cx.num_cells)}
+    for k in range(1, cx.dim + 1):
         g, p = matching.graphs[k], matching.parents[k]
-        if g.num_links == 0:
+        if not g.num_links:
             continue
-        child = g.node_mask & (p >= 0)  # non-root nodes, each with its parent link
-        link_cell = g.links[p.clamp(min=0)]
-        if g.primal:  # vertices and the edges of their trees go to the root vertex
-            dest = offset[0] + new_id[0][matching.root(1)]
-            target[0] = torch.where(child, dest, target[0])
-            target[1] = _scatter_where(target[1], link_cell, dest, child)
-        else:  # k-cells and their links go to the critical root; o-trees are split later
+        child = p >= 0
+        link_cell = g.links[p.clamp_min(0)]
+        if g.primal:
+            dest = sink
+        else:
             root = matching.root(k)
-            in_tree = child & (root >= 0)
-            dest = offset[k] + new_id[k][root.clamp(min=0)]
-            target[k] = torch.where(in_tree, dest, target[k])
-            target[k - 1] = _scatter_where(target[k - 1], link_cell, dest, in_tree)
-            in_o_tree = child & (root < 0)
-            o_tree[k] |= in_o_tree
-            o_tree[k - 1] = _scatter_where(o_tree[k - 1], link_cell, in_o_tree, in_o_tree)
-    return target, o_tree
-
-
-def _scatter_where(base: Tensor, index: Tensor, values: Tensor, mask: Tensor) -> Tensor:
-    """base with base[index[mask]] = values[mask], without synchronising (spare slot)."""
-    n = base.shape[0]
-    out = torch.cat([base, base.new_empty(1)])
-    out.scatter_(0, torch.where(mask, index, n), values)
-    return out[:n]
+            child = child & (root >= 0)
+            dest = offset[k] + new_id[k][root.clamp_min(0)]
+        # Ascending order visits each node dimension before it can receive
+        # link destinations from the level above.
+        buffers[g.node_dim][:-1] = torch.where(child, dest, dump)
+        skip = cx.num_cells[g.link_dim]
+        buffers[g.link_dim].scatter_(0, torch.where(child, link_cell, skip), dest)
+    return {j: buf[:-1] for j, buf in buffers.items()}
 
 
 def _pooled_support(cx: MuLefschetzComplex, k: int, new_id: Tensor, target: dict,
@@ -204,20 +214,26 @@ def _pooled_support(cx: MuLefschetzComplex, k: int, new_id: Tensor, target: dict
     owner = torch.where(new_id >= 0, offset[k] + new_id, target[k])
     dest = torch.cat([owner[cell], target[k - 1][link]])
     vertices = torch.cat([vertex, link_vertex])
-    keep = ((dest >= offset[k]) & (dest < offset[k + 1])).nonzero().squeeze(1)
-    return vertex_pairs(dest[keep] - offset[k], sink[vertices[keep]], offset[1])
+    # One discarded key saves a separate variable-length nonzero selection.
+    stride = max(1, offset[1])
+    keep = (dest >= offset[k]) & (dest < offset[k + 1])
+    key = torch.where(keep, (dest - offset[k]) * stride + sink[vertices], -1)
+    key = torch.unique(torch.cat([key.new_full((1,), -1), key]))[1:]
+    return torch.stack([key // stride, key % stride])
 
 
-def _split(cx: MuLefschetzComplex, j: int, mask: Tensor, sink: Tensor, num_sinks: int, dtype):
-    """Give each distinct current vertex one vote, then sum votes at coincident sinks."""
-    src = mask.nonzero().squeeze(1)
-    if src.numel() == 0:
-        return src, src, src.new_empty(0, dtype=dtype)
-    owner, vertex, degree = gather_rows(cx.vertex_support(j), src)
-    if bool((degree == 0).any()):
+def _split(cx: MuLefschetzComplex, j: int, mask: Tensor, sink: Tensor, num_sinks: int,
+           expected: int, dtype):
+    """Count distinct current vertices, preserving their votes when sinks coincide."""
+    cell, vertex = cx.vertex_support(j)
+    stride = max(1, num_sinks)
+    key = torch.where(mask[cell], cell * stride + sink[vertex], -1)
+    keys, votes = torch.unique(torch.cat([key.new_full((1,), -1), key]), return_counts=True)
+    keys, votes = keys[1:], votes[1:]
+    row = keys // stride
+    if torch.unique_consecutive(row).numel() != expected:
         raise ValueError(f"o-tree {j}-cell has no vertex support; supply its geometric incidence or vertex_index")
-    key, votes = torch.unique(owner * num_sinks + sink[vertex], return_counts=True)
-    row = key // num_sinks
+    degree = sink.new_zeros(mask.numel()).index_add_(0, row, votes)
     precision = torch.float64 if dtype == torch.float64 else torch.float32
     weight = votes.to(precision) / degree[row]
-    return src[row], key % num_sinks, weight.to(dtype)
+    return row, keys % stride, weight.to(dtype)
