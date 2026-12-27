@@ -101,6 +101,32 @@ mixing after sampling. A custom baseline must be independent of the graph's
 draws given its inputs. The returned `sample.score_delta` is a surrogate
 term and cannot be used as a normalized log probability.
 
+### Cycle-popping schedule
+
+Pure cycle popping, including RB and MC, checks for completion after
+`first_check=4` rounds, then doubles the interval up to the sampler's
+`check_every` limit (8 by default). Completed forests stay fixed. The
+chain-rule fallback path still checks after one round. The round limit
+remains a hard guard and raises if a cycle is still detected at the limit.
+
+At a check, `compact_threshold=0.5` rebuilds the working tensors when
+graphs still popping account for at most half of the current nodes. Set
+it to 0 to disable compaction or 1 to compact whenever the batch shrinks.
+Main and auxiliary graphs can finish independently.
+
+Compare the schedules on a prepared dataset using the same batch size.
+
+```sh
+uv run --no-sync python scripts/gpu_check.py configs/molhiv.yaml estimator=rb device=cuda steps=30
+uv run --no-sync python scripts/gpu_check.py configs/molhiv.yaml estimator=rb device=cuda steps=30 first_check=1 compact_threshold=1
+```
+
+The second command checks earlier and compacts more aggressively. Changing
+the schedule changes random number consumption, so identical seeds may
+produce different samples. The target law is unchanged. Existing default
+run directories are preserved. Use a fresh output directory for timing
+or training comparisons across versions.
+
 ## Incidence notation
 
 **Migration from 0.1.0.** The meaning of `cx.kappa(k)` has changed. Replace

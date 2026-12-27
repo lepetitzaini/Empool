@@ -47,11 +47,9 @@ class MatchingSampler:
 
     Sampling: Wilson's cycle popping, in parallel. Every node draws an arrow (root, ground or a
     neighbour); all nodes on cycles redraw until no cycle is left. Exact [Propp & Wilson 1998].
-    Each check shrinks the work to the graphs still popping. The round count has a heavy tail
-    (roughly 1 + deg e^gap pops per node), so stragglers are redrawn exactly by the spanning-tree
-    chain rule, whose cost is fixed: one step per edge of the largest straggler. The switch
-    follows the ski-rental rule: once the rounds spent reach `fallback` times that edge count,
-    which costs at most twice the better of the two choices made in hindsight.
+    Completed graphs remain fixed. Compact when enough nodes have finished to justify
+    rebuilding the index arrays. With the optional fallback, stragglers are redrawn by
+    the spanning-tree chain rule, one step per edge of the largest straggler.
     MAP: maximum spanning tree of Gamma_{k-1} plus a super-root (Boruvka), oriented towards the
     super-root.
     Full probabilities use K = M^-1. Independent interior-link components can be
@@ -61,9 +59,9 @@ class MatchingSampler:
     Paired rb/mc sampling uses only cycle popping, never the dense fallback. Both
     draws share the same conditioned scores, but only the main draw updates availability.
 
-    Host synchronisations per level: one for the sizes; a few at each popping check (after
-    rounds 1, 3, 7, 15, then every `check_every`, and when the switch is due); one per size
-    bucket in the chain rule; and, for MAP, one every `check_every` orientation rounds.
+    The popping loop reads one graph activity mask per check, plus a single variable-size
+    selection per compaction. Checks start after first_check rounds without fallback,
+    or one round with fallback. The interval then doubles up to check_every.
 
     To draw S samples per complex (e.g. for RLOO), batch S copies of it: samples are independent
     across graphs.
@@ -81,12 +79,16 @@ class MatchingSampler:
               one (0: after one round; None: never). Speed only; exact either way.
         fallback_max_nodes: stragglers larger than this keep popping (dense blocks grow as n^2).
         max_rounds: safety limit for cycle popping.
+        first_check: first check interval for pure cycle popping, capped by check_every.
+        compact_threshold: compact when at most this fraction of the current nodes
+            remain in busy graphs. 0 disables compaction, 1 compacts on any shrink.
         block_layout: "component" splits all disconnected pairing graphs, "graph" uses
             graph blocks. "auto" checks intermediate ranks and batches whose largest
             active graph has at least 64 nodes. Singleton blocks use scalar arithmetic.
     """
 
-    __slots__ = ("gap", "span", "rule", "dtype", "check_every", "fallback", "fallback_max_nodes", "max_rounds", "block_layout")
+    __slots__ = ("gap", "span", "rule", "dtype", "check_every", "fallback", "fallback_max_nodes", "max_rounds",
+                 "block_layout", "first_check", "compact_threshold")
 
     def __init__(
         self,
@@ -99,6 +101,8 @@ class MatchingSampler:
         fallback_max_nodes: int = 256,
         max_rounds: int = 100_000,
         block_layout: Literal["auto", "component", "graph"] = "auto",
+        first_check: int = 4,
+        compact_threshold: float = 0.5,
     ) -> None:
         if block_layout not in ("auto", "component", "graph"):
             raise ValueError(f"unknown block_layout {block_layout!r}")
@@ -111,10 +115,17 @@ class MatchingSampler:
         self.fallback = fallback
         self.fallback_max_nodes = int(fallback_max_nodes)
         self.max_rounds = int(max_rounds)
+        self.first_check = int(first_check)
+        self.compact_threshold = float(compact_threshold)
+        if min(self.check_every, self.first_check, self.max_rounds) < 1:
+            raise ValueError("check_every, first_check and max_rounds must be positive")
+        if not 0 <= self.compact_threshold <= 1:
+            raise ValueError("compact_threshold must lie in [0, 1]")
 
     def __repr__(self) -> str:
         return (f"MatchingSampler(gap={self.gap}, span={self.span}, rule={self.rule!r}, dtype={self.dtype}, "
-                f"check_every={self.check_every}, fallback={self.fallback}, block_layout={self.block_layout!r})")
+                f"check_every={self.check_every}, first_check={self.first_check}, "
+                f"compact_threshold={self.compact_threshold}, fallback={self.fallback}, block_layout={self.block_layout!r})")
 
     def repeat_top(self, cx: MuLefschetzComplex, scores: Callable[[int, PairingGraph], tuple[Tensor, Tensor]],
                    copies: int) -> _RepeatedTop:
@@ -395,67 +406,77 @@ class MatchingSampler:
         """Parallel cycle popping with an optional chain-rule fallback for stragglers.
 
         A node lies on a cycle iff it is in the image of step^(2^s) for 2^s > n_max and is not a
-        root (roots are fixed points; the ground is the extra index N). At each check, popping
-        shrinks to the graphs that still had a cycle. Once the rounds reach `fallback` times the
-        edge count (nodes + links) of the largest of them, and if they have at most
-        `fallback_max_nodes` nodes, they are redrawn by `_chain_rule`. This is
-        exact because the forest cycle popping returns is independent of the set of cycles it
-        popped [Wilson 1996], and the number of parallel rounds is a function of that set.
+        root. The extra node is the ground. Only cycle nodes change their choices,
+        so checking less frequently leaves a finished forest unchanged. The optional
+        chain-rule switch still depends only on the cycles popped [Wilson 1996].
         """
         device = opt_node.device
-        N = node_graph.numel()
-        B, O = host.shape[0], opt_node.shape[0]
-        choice = torch.empty(N, dtype=torch.long, device=device)
-        sub_nodes, sub_opts = torch.arange(N, device=device), torch.arange(O, device=device)
-        node, w, target, n, steps = opt_node, logw, opt_target, N, max(1, n_max.bit_length())
-        sub_choice = _draw(node, w, n, generator)
-        rounds, period = 0, 1
-        while True:
+        N, B = node_graph.numel(), host.numel()
+        node, w, target, n = opt_node, logw, opt_target, N
+        busy = torch.empty(B + 1, dtype=torch.bool, device=device)
+        rounds = 0
+        period = 1 if fallback is not None else min(self.first_check, self.check_every)
+
+        while True:  # initialise scratch only when the working set changes
             local = torch.arange(n, device=device)
-            sink = target.new_full((1,), n)
-            for _ in range(period):
-                step = torch.cat([target[sub_choice], sink])
-                end = step
-                for _ in range(steps):
-                    end = end[end]
-                on_cycle = torch.zeros(n + 1, dtype=torch.bool, device=device)
-                on_cycle[end] = True
-                popped = on_cycle[:n] & (step[:n] != local)
-                sub_choice = torch.where(popped, _draw(node, w, n, generator), sub_choice)
-                rounds += 1
-            choice[sub_nodes] = sub_opts[sub_choice]
-            busy = torch.zeros(B + 1, dtype=torch.bool, device=device)
-            busy[torch.where(popped, node_graph[sub_nodes], B)] = True
-            busy = busy[:B].cpu()  # host synchronisation
-            if not bool(busy.any()):
+            graph = node_graph[sub_nodes] if n < N else node_graph
+            step = target.new_full((n + 1,), n)
+            on_cycle = torch.empty(n + 1, dtype=torch.bool, device=device)
+            draw = _ArrowDraw(node, w, n, generator)
+            if n == N:
+                sub_nodes, sub_opts = local, draw.ids
+                choice = sub_choice = draw().clone()
+            # Bound path lengths over ALL resident graphs. A finished graph can
+            # have a longer path than any graph still popping.
+            steps = max(1, n_max.bit_length())
+            while True:
+                period = min(period, self.max_rounds - rounds)
+                for _ in range(period):
+                    torch.index_select(target, 0, sub_choice, out=step[:n])
+                    end = step
+                    for _ in range(steps):
+                        end = torch.index_select(end, 0, end)
+                    on_cycle.zero_().index_fill_(0, end, True)
+                    popped = on_cycle[:n] & (step[:n] != local)
+                    torch.where(popped, draw(), sub_choice, out=sub_choice)
+                rounds += period
+                busy.zero_().index_fill_(0, torch.where(popped, graph, B), True)
+                # Keep the device mask for compaction, avoiding a host-to-device copy.
+                active = busy[:B].cpu()
+                sizes = host[active]
+                if not sizes.numel():
+                    break
+                if rounds >= self.max_rounds:
+                    raise RuntimeError(f"cycle popping did not finish in {rounds} rounds; lower `gap`")
+                period = min(2 * period, self.check_every)
+                switch = False
+                if fallback is not None:
+                    due = math.ceil(self.fallback * int(fallback[0][active].max()))
+                    switch = rounds >= due and int(sizes.max()) <= self.fallback_max_nodes
+                    if switch:
+                        break
+                    if rounds < due:
+                        period = min(period, due - rounds)
+                remaining = int(sizes.sum())
+                if remaining < n and remaining <= n * self.compact_threshold:
+                    break
+
+            # Until the first compaction, sub_choice already aliases choice.
+            if n < N:
+                choice[sub_nodes] = sub_opts[sub_choice]
+            if not sizes.numel():
                 return choice, rounds
-            if rounds >= self.max_rounds:
-                raise RuntimeError(f"cycle popping did not finish in {rounds} rounds; lower `gap`")
-            n_max = int(host[busy].max())
-            due = None
-            if fallback is not None:
-                host_edges, a, b, e0, e1, inter, split = fallback
-                due = math.ceil(self.fallback * int(host_edges[busy].max()))
-            if due is not None and rounds >= due and n_max <= self.fallback_max_nodes:
-                nodes_s, options = self._chain_rule(a, b, e0, e1, inter, node_graph, host, busy, N, generator, split)
+            if switch:
+                _, a, b, e0, e1, inter, split = fallback
+                nodes_s, options = self._chain_rule(
+                    a, b, e0, e1, inter, node_graph, host, active, N, generator, split)
                 choice[nodes_s] = options
                 return choice, rounds
-            # shrink to the graphs still popping
-            keep = busy.to(device)[node_graph]
-            sub_nodes = keep.nonzero().squeeze(1)
-            n = sub_nodes.shape[0]
-            remap = torch.full((N + 1,), -1, dtype=torch.long, device=device)
-            remap[sub_nodes] = torch.arange(n, device=device)
-            remap[N] = n
-            sub_opts = ((opt_node < N) & keep[opt_node.clamp(max=N - 1)]).nonzero().squeeze(1)
-            node, target, w = remap[opt_node[sub_opts]], remap[opt_target[sub_opts]], logw[sub_opts]
-            opt_remap = torch.full((O,), -1, dtype=torch.long, device=device)
-            opt_remap[sub_opts] = torch.arange(sub_opts.shape[0], device=device)
-            sub_choice = opt_remap[choice[sub_nodes]]
-            steps = max(1, n_max.bit_length())
-            period = min(2 * period, self.check_every)
-            if due is not None and rounds < due:
-                period = min(period, due - rounds)  # check exactly when the switch is due
+
+            rows, opts, node, target, sub_choice = _compact_options(
+                busy[graph], remaining, node, target, sub_choice)
+            sub_nodes, sub_opts, w = sub_nodes[rows], sub_opts[opts], w[opts]
+            n, n_max = remaining, int(sizes.max())
 
     def _chain_rule(self, a, b, e0, e1, inter, node_graph, host, busy, N: int, generator, split):
         """Exact forests of the `busy` graphs, drawn edge by edge.
@@ -910,16 +931,45 @@ class _Kernel(torch.autograd.Function):
         return dM, None, None
 
 
-def _draw(node: Tensor, logw: Tensor, N: int, generator) -> Tensor:
-    """One fresh arrow per node, by the Gumbel-max trick over its options."""
-    O = logw.shape[0]
-    u = torch.rand(O, dtype=logw.dtype, device=logw.device, generator=generator)
-    key = logw - torch.log(-torch.log(u))
-    best = torch.full((N + 1,), float("-inf"), dtype=logw.dtype, device=logw.device)
-    best = best.scatter_reduce_(0, node, key, "amax")
-    win = torch.where(key == best[node], torch.arange(O, device=logw.device), O)
-    choice = torch.full((N + 1,), O, dtype=torch.long, device=logw.device)
-    return choice.scatter_reduce_(0, node, win, "amin")[:N]
+def _compact_options(keep, remaining, node, target, choice):
+    """Reindex whole busy graphs, preserving ground targets and dropping dump options.
+
+    The host already knows the retained node count. Concatenating the masks
+    needs only one variable-length selection for both sets of indices.
+    """
+    n = keep.numel()
+    keep_opt = torch.cat([keep, keep.new_zeros(1)])[node]
+    indices = torch.cat([keep, keep_opt]).nonzero().flatten()
+    rows, opts = indices[:remaining], indices[remaining:] - n
+    # Only retained entries are read. Endpoints belong to the same graph,
+    # except for the ground sentinel, which moves from n to remaining.
+    remap = node.new_empty(n + 1)
+    remap[rows] = torch.arange(remaining, device=node.device)
+    remap[n].fill_(remaining)
+    opt_remap = node.new_empty(node.numel())
+    opt_remap[opts] = torch.arange(opts.numel(), device=node.device)
+    return rows, opts, remap[node[opts]], remap[target[opts]], opt_remap[choice[rows]]
+
+
+class _ArrowDraw:
+    """Gumbel-max over outgoing options. The returned scratch view is valid until the next draw."""
+
+    def __init__(self, node, logw, n, generator):
+        self.node, self.logw, self.generator = node, logw, generator
+        self.ids = torch.arange(node.numel(), device=node.device)
+        self.key = torch.empty_like(logw)
+        self.best = logw.new_empty(n + 1)
+        self.choice = node.new_empty(n + 1)
+
+    def __call__(self):
+        key = self.key.uniform_(generator=self.generator)
+        key.log_().neg_().log_()
+        torch.sub(self.logw, key, out=key)
+        self.best.fill_(-torch.inf).scatter_reduce_(0, self.node, key, "amax")
+        size = self.node.numel()
+        win = torch.where(key == self.best.index_select(0, self.node), self.ids, size)
+        self.choice.fill_(size).scatter_reduce_(0, self.node, win, "amin")
+        return self.choice[:-1]
 
 
 def _follow(step: Tensor, N: int, n_max: int) -> Tensor:

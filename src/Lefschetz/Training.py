@@ -58,6 +58,10 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
                    "log_t1_entropy"}
     if settings.get("block_layout", "auto") == "auto":
         operational.add("block_layout")  # preserve run IDs of existing configs
+    # Preserve existing run IDs, but distinguish explicit scheduling experiments.
+    for key, default in (("first_check", 4), ("compact_threshold", 0.5)):
+        if settings.get(key, default) == default:
+            operational.add(key)
     experiment = {k: v for k, v in settings.items() if k not in operational}
     # Existing run directories hash the integer ablation under its old name.
     if experiment.get("rule") == "kappa":
@@ -131,9 +135,13 @@ class Config:
     score_mode: str = "coupled"             # coupled | independent
     log_t1_entropy: bool = False            # exact diagnostic for ungated, unregularised T1
     block_layout: str = "auto"              # auto | component | graph
+    first_check: int = 4                   # pure cycle popping only
+    compact_threshold: float = 0.5         # maximum active node fraction for compaction
 
     def __post_init__(self) -> None:
         self.rule = canonical_rule(self.rule)
+        if self.first_check < 1 or not 0 <= self.compact_threshold <= 1:
+            raise ValueError("require first_check >= 1 and compact_threshold in [0, 1]")
         if self.estimator in ("rb", "mc"):
             if self.entropy_weight or self.ratio_weight or self.log_t1_entropy:
                 raise ValueError("rb and mc do not compute exact entropy or expected retention")
@@ -191,6 +199,7 @@ def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
         gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
         pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,
         pooling=cfg.pooling, score_mode=cfg.score_mode, block_layout=cfg.block_layout,
+        first_check=cfg.first_check, compact_threshold=cfg.compact_threshold,
     )
 
 
