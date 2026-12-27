@@ -10,7 +10,7 @@ from torch import Tensor
 
 from .MorseMatching import MorseMatching, used_links
 from .MuLefschetzComplex import MuLefschetzComplex
-from .PairingGraph import PairingGraph
+from .PairingGraph import PairingGraph, PairingRule, canonical_rule
 
 Scores = Union[
     Mapping[int, tuple[Tensor, Tensor]],
@@ -31,7 +31,7 @@ class _RepeatedTop(NamedTuple):
 class MatchingSampler:
     """Draws Morse matchings from the forest distribution of Section 2.3, or their MAP.
 
-    Level k has a root score a(x) for each node and a link score b(sigma) for each link of Gamma_k:
+    Level k has a root score a(x) for each node and a link score b(sigma) for each link of Gamma_{k-1}:
 
         P(F) = exp(sum of a over roots + sum of b over links of F) / det M,
         M = diag(e^a + ground weights) + Laplacian of the interior links weighted by e^b.
@@ -51,7 +51,7 @@ class MatchingSampler:
     chain rule, whose cost is fixed: one step per edge of the largest straggler. The switch
     follows the ski-rental rule: once the rounds spent reach `fallback` times that edge count,
     which costs at most twice the better of the two choices made in hindsight.
-    MAP: maximum spanning tree of Gamma_k plus a super-root (Boruvka), oriented towards the
+    MAP: maximum spanning tree of Gamma_{k-1} plus a super-root (Boruvka), oriented towards the
     super-root.
     Full probabilities use K = M^-1. Independent interior-link components can be
     factored in dense batches grouped by size. The log determinant comes from Cholesky, and marginals and routing use entries of K.
@@ -89,7 +89,7 @@ class MatchingSampler:
         self,
         gap: float | None = 4.0,
         span: float | None = 30.0,
-        rule: Literal["mu", "eps"] = "mu",
+        rule: PairingRule = "mu",
         dtype: torch.dtype = torch.float64,
         check_every: int = 8,
         fallback: float | None = 0.85,
@@ -102,7 +102,7 @@ class MatchingSampler:
         self.block_layout = block_layout
         self.gap = gap
         self.span = span
-        self.rule = rule
+        self.rule = canonical_rule(rule)
         self.dtype = dtype
         self.check_every = int(check_every)
         self.fallback = fallback
@@ -132,10 +132,10 @@ class MatchingSampler:
     ) -> MatchingSample:
         """Draw one matching per graph of the batch, top-down from level d to level 1.
 
-        scores: either a mapping k -> (a_k, b_k), with a_k of shape (n_{node dim},) over node
-            cells and b_k of shape (n_{link dim},) over link cells; or a callable
-            (k, graph) -> (a_k over node cells, b_k over graph.links). Use the callable when link
-            scores depend on the link's ends in Gamma_k, which depend on the higher levels.
+        scores: either a mapping k -> (a, b), with a of shape (n_{node dim},) over node
+            cells and b of shape (n_{link dim},) over link cells; or a callable
+            (k, graph) -> (a over node cells, b over graph.links). Use the callable when link
+            scores depend on the link's ends in Gamma_{k-1}, which depend on the higher levels.
         mode: "sample" (exact sample) or "map" (most probable forest at each level, given the
             ones above).
         probabilities: True gives exact likelihoods, entropy, marginals and routing. False
@@ -406,7 +406,7 @@ class MatchingSampler:
     def _chain_rule(self, a, b, e0, e1, inter, node_graph, host, busy, N: int, generator, split):
         """Exact forests of the `busy` graphs, drawn edge by edge.
 
-        A rooted spanning forest is a spanning tree of Gamma_k plus a super-root (root edges
+        A rooted spanning forest is a spanning tree of Gamma_{k-1} plus a super-root (root edges
         weighted e^a). Draw the tree's edges in turn: P(e | earlier draws) = w_e b_e^T K b_e, the
         weighted effective resistance after contracting the kept edges and deleting the others.
         Update K by rank one: K - (Kb)(Kb)^T / R to contract, K + w (Kb)(Kb)^T / (1 - w R) to
@@ -497,7 +497,7 @@ class MatchingSampler:
         return nodes_s, options
 
     def _map(self, a: Tensor, b: Tensor, e0: Tensor, e1: Tensor, N: int, L: int, n_max: int) -> Tensor:
-        """Edges of Gamma_k plus a super-root N: root edges (x, N) weighted a(x), links (x, y or N) weighted b."""
+        """Edges of Gamma_{k-1} plus a super-root N: root edges (x, N) weighted a(x), links (x, y or N) weighted b."""
         device = a.device
         u = torch.cat([torch.arange(N, device=device), e0])
         v = torch.cat([torch.full((N,), N, dtype=torch.long, device=device), e1])
@@ -539,7 +539,7 @@ class ForestLevel:
     link arrays follow graph.links. The probability fields are None when none were asked for.
 
     Attributes:
-        graph:          the pairing graph Gamma_k.
+        graph:          the pairing graph Gamma_{k-1}.
         parent:         (n_{node dim},) parent link of each node cell; -1 for roots and non-nodes.
         node_cell:      (N,) the cell of each node.
         root:           (N,) root of each node's tree, as a node index; N for o-trees.

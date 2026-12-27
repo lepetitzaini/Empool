@@ -14,13 +14,13 @@ The tests generate small complexes and a local MANTRA-format fixture. Training, 
 
 | Pytest selection | What it checks |
 | --- | --- |
-| `-m unit` | Signed incidence and input validation, integer and finite-field homology, forest probabilities, pooling gates, and estimator gradients. |
+| `-m unit` | Integer incidence, multiplicity and input validation, integer and finite-field homology, forest probabilities, pooling gates, and estimator gradients. |
 | `-m integration` | Stacked Morse reductions against elementary cancellations, sparse vertex support, cell routing, batching, data conversion, and optimizer steps. |
 | `-m e2e` | The training CLI stops after an epoch and resumes in a fresh process. The final model, optimizer and scheduler states must match an uninterrupted CPU run exactly. |
 | `-m statistical` | On each of two small pairing graphs, compares 4,096 seeded draws per sampler configuration with the enumerated distribution. Covers cycle popping and the chain-rule fallback. |
 | `-m cuda` | On a CUDA device, compares MAP pairings, signed incidences, vertex support, probabilities and gradients with the CPU results. |
 
-The sampler tests also compare analytic gradients with differentiation of the enumerated law. The reduction tests use a dense reference that eliminates one pair at a time, including both multiplicity counts for geometric unit pivots.
+The sampler tests also compare analytic gradients with differentiation of the enumerated law. The reduction tests use a dense reference that eliminates one pair at a time, including both multiplicity counts for pivots with unit multiplicity.
 
 ### Continuous integration
 

@@ -35,7 +35,7 @@ def test_backbone_can_distinguish_the_torus_attachment_from_a_constant_one():
         for param in layer.parameters():
             param.zero_()
         # With both input channels zero, the only signal into the face is the
-        # down-message embedding for (|mu|, |eps|) = (2, 0).
+        # down-message embedding for (mu, |kappa|) = (2, 0).
         layer.down_type[1].weight[6, 0] = 1
         layer.update[2][0].weight[0, 2] = 1
         layer.update[2][-1].weight[0, 0] = 1

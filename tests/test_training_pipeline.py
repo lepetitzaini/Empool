@@ -345,3 +345,28 @@ def test_paired_forest_cli_trains_both_arms(training_case, tmp_path):
         assert summary["config"]["eval_mode"] == "sample"
         assert summary["val_copies"] == summary["test_copies"] == 3
         assert 0 < summary["test_kept1_0"] <= 1
+
+
+@pytest.mark.integration
+def test_kappa_rule_resumes_legacy_eps_checkpoint(training_case):
+    cfg, data = training_case
+    cfg = cfg.replace(rule="kappa", epochs=1)
+    legacy = Config.from_file(overrides=["rule=eps"])
+    assert legacy.rule == "kappa"
+    assert legacy.run_name() == Config(rule="kappa").run_name()
+    assert legacy.run_name() != Config(rule="mu").run_name()
+    run = Path(fit(cfg, data, log=lambda _: None)["run_dir"])
+    # Use the original rule spelling in both independent compatibility checks.
+    config_path = run / "config.json"
+    old = json.loads(config_path.read_text())
+    old["rule"] = "eps"
+    config_path.write_text(json.dumps(old))
+    checkpoint = torch.load(run / "last.pt", weights_only=False)
+    checkpoint["config"]["rule"] = "eps"
+    torch.save(checkpoint, run / "last.pt")
+    messages = []
+    result = fit(cfg.replace(epochs=2), data, log=messages.append)
+    assert Path(result["run_dir"]) == run
+    assert any("resumed" in line and "epoch 1" in line for line in messages)
+    with pytest.raises(ValueError, match="incompatible.*rule"):
+        fit(cfg.replace(name=run.name, rule="mu"), data)

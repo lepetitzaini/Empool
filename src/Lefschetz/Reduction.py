@@ -62,7 +62,7 @@ class Reduction:
 def reduce(matching: MorseMatching, weight_dtype: torch.dtype = torch.float32) -> Reduction:
     """Reduce matching.complex along the matching.
 
-    Both the signed incidence blocks and the sparse vertex supports are carried
+    Both the positive and negative incidence counts and the sparse vertex supports are carried
     to the critical cells. Support is used only for feature routing.
     """
     cx, d = matching.complex, matching.dim
@@ -98,10 +98,10 @@ def _transport(matching: MorseMatching, new_id: dict, counts: list[int], k: int)
     root. At higher levels, rows move to their critical roots and only critical
     columns survive. Both cases swap mu+ and mu- when the basis sign flips.
 
-    With the eps pairing rule we still sum these two counts as features, even
-    when their difference is zero. Their difference gives the integer Morse
-    boundary. Interpreting the counts as geometric gradient-path counts
-    requires geometric unit pivots.
+    The difference of the counts gives the integer Morse boundary. The mu
+    rule transports multiplicities along alternating paths in the current
+    complex. After several reductions these may overcount paths in the
+    original complex. The kappa ablation only requires an integer unit pivot.
     """
     cx = matching.complex
     rows, cols = cx.mu_index[k]

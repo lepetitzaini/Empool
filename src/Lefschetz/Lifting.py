@@ -1,15 +1,13 @@
 """From graphs and simplicial complexes to Lefschetz complexes (L, mu) (notes, Section 2.1).
 
-Orientations come from vertex indices, so every conversion is deterministic:
-- an edge {u, v} with u < v runs u -> v: mu(e, v) = (1, 0) and mu(e, u) = (0, 1). A self-loop at v
-  gets mu(e, v) = (1, 1): a loop is attached to v at both ends, with opposite signs.
-- a ring starts at its smallest vertex and turns towards the smaller of its two neighbours. Each of
-  its edges gets (1, 0) if the edge runs the same way as this traversal, (0, 1) otherwise.
-- a simplex [v_0 < ... < v_k] gives its facet without v_i the value (1, 0) for even i and (0, 1)
-  for odd i.
-The outputs satisfy (M1)-(M3) and their homology is that of the graph, the 2-complex or the
-simplicial complex (checked in the tests against MANTRA's integral homology). Rings and simplices
-are regular cells (|mu| = 1 on every face); pooling makes higher multiplicities appear later.
+Vertex indices determine orientations. We store the counts (mu+, mu-).
+- An edge u -> v with u < v contributes (0, 1) at u and (1, 0) at v.
+  A loop contributes (1, 1) at its vertex, so mu = 2 and kappa = 0.
+- A ring starts at its smallest vertex and turns towards the smaller of its
+  two neighbours. Edges oriented along this traversal get (1, 0), others (0, 1).
+- For a simplex [v_0 < ... < v_k], the facet omitting v_i gets (1, 0) for even i
+  and (0, 1) for odd i.
+Each facet of a regular input cell has mu = abs(kappa) = 1.
 
 Everything here runs once per dataset, on CPU, before caching (Datasets.py).
 """

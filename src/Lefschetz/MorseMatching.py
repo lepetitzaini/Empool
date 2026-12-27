@@ -3,29 +3,28 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal
 
 import torch
 from torch import Tensor
 
 from .MuLefschetzComplex import MuLefschetzComplex
-from .PairingGraph import PairingGraph
+from .PairingGraph import PairingGraph, PairingRule
 
 
 class MorseMatching:
     """The matching chosen by one pooling layer on a complex (possibly a batch).
 
-    Stored in forest form: for each level k = 1..d, the pairing graph Gamma_k it
+    Stored in forest form: for each level k = 1..d, the pairing graph Gamma_{k-1} it
     was chosen on and one parent pointer per node, i.e. per node_dim-cell:
 
         parents[k][x] = index into graphs[k].links of the link from x to its
-                        parent, or -1 if x is a root or not a node of Gamma_k.
+                        parent, or -1 if x is a root or not a node of Gamma_{k-1}.
 
     A non-root node is paired with its parent link: (sigma, tau) = (link, x) at
     dual levels, (x, link) at level 1. A node whose parent link is a ground link
     belongs to an o-tree: its tree has no critical cell. The Forest lemma gives
-    acyclicity on the support used to build Gamma_k, with cells matched at level
-    k + 1 marked unavailable. The default rule uses |mu| and the eps ablation
+    acyclicity on the support used to build Gamma_{k-1}, with cells matched at level
+    k + 1 marked unavailable. The default rule uses mu and the kappa ablation
     uses the support of the integer boundary.
 
     A matching only makes sense relative to its complex, so it keeps a reference
@@ -87,7 +86,7 @@ class MorseMatching:
         other = g.ends[link, 1 - side]  # the parent node, -1 for the ground
         jump = torch.where(has_parent, torch.where(other >= 0, other, ground), nodes)
 
-        # Eliminating a unit pivot gives the factor -eps_left * eps_right.
+        # Eliminating a unit pivot gives the factor -kappa_left * kappa_right.
         # A ground link has a zero endpoint, so only interior links can flip.
         left, right = g.signs(self.complex).unbind(dim=1)
         step = has_parent & (left == right)[link]
@@ -104,7 +103,7 @@ class MorseMatching:
     # ------------------------------------------------------------ matched cells
 
     def used_links(self, k: int) -> Tensor:
-        """(num_cells[link_dim],) bool: the links of Gamma_k used by the forest
+        """(num_cells[link_dim],) bool: the links of Gamma_{k-1} used by the forest
         (including ground links), i.e. the link cells matched at level k."""
         g = self.graphs[k]
         return used_links(g, self.parents[k], self.complex.num_cells[g.link_dim])
@@ -136,12 +135,12 @@ class MorseMatching:
 
     # ------------------------------------------------------------ validation
 
-    def validate(self, rule: Literal["mu", "eps"] = "mu") -> None:
+    def validate(self, rule: PairingRule = "mu") -> None:
         """Raise ValueError unless this is a forest matching of its complex.
 
         Checks, per level: shapes; parents only on nodes; every non-root node is an
         end of its parent link; every link has at most one child; no cycle in the
-        parent pointers; and Gamma_k equals the pairing graph rebuilt from the
+        parent pointers; and Gamma_{k-1} equals the pairing graph rebuilt from the
         complex, with the cells matched at level k + 1 unavailable. Together these
         give acyclicity on the support specified by rule (Forest lemma). Finally,
         every cell is matched at most once. Synchronises: meant for tests and debug mode.

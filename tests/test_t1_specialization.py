@@ -109,7 +109,7 @@ def test_train_step_matches_full_unshared_rloo(mixed_batch, copies, diagnostic, 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("gate,mode,rule", [("none", "sample", "eps"), ("value", "sample", "mu"), ("magic", "map", "mu")])
+@pytest.mark.parametrize("gate,mode,rule", [("none", "sample", "kappa"), ("value", "sample", "mu"), ("magic", "map", "mu")])
 def test_shared_exact_statistics_and_routing_match_unshared(mixed_batch, gate, mode, rule):
     cx, h = mixed_batch.complex, mixed_batch.x
     copies = 4

@@ -36,15 +36,15 @@ class _SymmetricForm(nn.Module):
 
 
 class Scorer(nn.Module):
-    """Scores of the forest distribution at each level k (notes, Section 2.3):
+    """At code level k, let j = k - 1 be the index of the forest in the paper.
 
-        a_k(x)     = w_k^T h_x
-        b_k(sigma) = min(a_k(x), a_k(y)) + rho_k(sigma)
-        rho_k      = gap - softplus(gap - r_k)                  (smoothly below gap)
-        r_k(sigma) = MLP_k( h_sigma || h_x + h_y || (P_k h_x) * (P_k h_y) )
+        a_j(x)     = w_j^T h_x
+        b_j(sigma) = min(a_j(x), a_j(y)) + rho_j(sigma)
+        rho_j      = gap - softplus(gap - r_j)                  (smoothly below gap)
+        r_j(sigma) = MLP_j( h_sigma || h_x + h_y || (P_j h_x) * (P_j h_y) )
 
-    Here x and y are the ends of the link sigma in Gamma_k. For a ground link, h_y is a learned
-    vector o_k and a_k(y) = a_k(x).
+    Here x and y are the ends of the link sigma in Gamma_j. For a ground link, h_y is a learned
+    vector o_j and a_j(y) = a_j(x).
 
     - The link score sees the link cell itself and is symmetric in its ends. The last block
       contains every bilinear form h_x^T W h_y with W symmetric of rank <= rank.

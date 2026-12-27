@@ -477,9 +477,9 @@ def _mantra_item(args):
             faces = torch.zeros(cx.num_cells[k])
             cofaces = torch.zeros(cx.num_cells[k])
             if k >= 1:
-                faces.index_add_(0, cx.mu_index[k][0], cx.mu_abs(k).float())
+                faces.index_add_(0, cx.mu_index[k][0], cx.mu(k).float())
             if k < dim:
-                cofaces.index_add_(0, cx.mu_index[k + 1][1], cx.mu_abs(k + 1).float())
+                cofaces.index_add_(0, cx.mu_index[k + 1][1], cx.mu(k + 1).float())
             x[k] = torch.stack([faces, cofaces], 1).log1p()
     return _pack(cx, x)
 

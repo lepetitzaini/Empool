@@ -25,6 +25,7 @@ from .Backbone import Backbone, CellEmbedding, readout
 from .FeaturePooling import FeaturePooling
 from .MatchingSampler import MatchingSample, MatchingSampler, ProbabilityRequest
 from .MuLefschetzComplex import MuLefschetzComplex
+from .PairingGraph import PairingRule
 from .Reduction import reduce
 from .Scorer import ScoreMode, Scorer
 
@@ -59,7 +60,7 @@ class EmpoolLayer(nn.Module):
         gap: Optional[float] = 4.0,
         span: Optional[float] = 30.0,
         merge: float = 0.0,
-        rule: Literal["mu", "eps"] = "mu",
+        rule: PairingRule = "mu",
         scorer_layers: int = 2,
         pool_layers: int = 2,
         sampler_dtype: torch.dtype = torch.float64,
@@ -145,7 +146,7 @@ class EmpoolNet(nn.Module):
         readout: "sum" or "mean".
         head_layers: Linear layers of the head.
         dropout: in the backbone's MLPs and the head.
-        max_multiplicity: clamp of (|mu|, |eps|) in the incidence embeddings.
+        max_multiplicity: clamp of (mu, |kappa|) in the incidence embeddings.
         gate, gap, span, merge, rule, scorer_layers, pool_layers, sampler_dtype, learn_scores,
         sampler_options: EmpoolLayer settings, the same for every pooling layer.
     """
@@ -168,7 +169,7 @@ class EmpoolNet(nn.Module):
         gap: Optional[float] = 4.0,
         span: Optional[float] = 30.0,
         merge: float = 0.0,
-        rule: Literal["mu", "eps"] = "mu",
+        rule: PairingRule = "mu",
         scorer_layers: int = 2,
         pool_layers: int = 2,
         sampler_dtype: torch.dtype = torch.float64,

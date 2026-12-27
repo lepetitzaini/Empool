@@ -17,18 +17,16 @@ class CellularLayer(nn.Module):
 
     For each k-cell s, with faces t (block mu_index[k]) and cofaces r (block mu_index[k + 1]):
 
-        down(s) = sum over faces t   of relu(W_down h_t + E_down[|mu|, |eps|])
-        up(s)   = sum over cofaces r of relu(W_up h_r + E_up[|mu|, |eps|])
+        down(s) = sum over faces t   of relu(W_down h_t + E_down[mu, |kappa|])
+        up(s)   = sum over cofaces r of relu(W_up h_r + E_up[mu, |kappa|])
         h'(s)   = LayerNorm(h_s + MLP_k((1 + eps_k) h_s || down(s) || up(s)))
 
-    - Boundary and coboundary messages are as expressive as the full cellular WL test. They
-      cost one pass over each incidence block, with no pairs of cells sharing a face or coface.
-    - Sum aggregation and an MLP (GIN-style), so the layers before a pooling layer are injective.
-    - Each incidence carries (|mu|, |eps|) = (mu+ + mu-, |mu+ - mu-|): how many times s runs
-      over t, and whether those runs agree or cancel. Both are unchanged when a cell is
-      re-oriented, so the output does not depend on the arbitrary orientations of the input.
-      After pooling they carry the topology (|eps| = 2 on the 2-cell of a reduced RP^2).
-      The embeddings clamp both at max_multiplicity.
+    - Boundary and coboundary messages use one pass over each incidence block.
+    - eps_k is the learned GIN-style self-feature coefficient.
+    - Each incidence carries (mu, |kappa|) = (mu+ + mu-, |mu+ - mu-|).
+      Both values are invariant under cell reorientation. The embeddings
+      clamp them at max_multiplicity.
+
     - Parameters depend only on dim, channels and max_multiplicity: complexes of every size,
       before and after pooling, go through the same weights. Each parameter is used whenever
       the batch has cells in the dimensions it connects.
@@ -155,9 +153,9 @@ class CellEmbedding(nn.Module):
 
 
 def incidence_types(cx: MuLefschetzComplex, k: int, max_multiplicity: int) -> Tensor:
-    """Index of (|mu|, |eps|) for every incidence of block k, both clamped at max_multiplicity."""
+    """Index of (mu, |kappa|) for every incidence of block k, both clamped at max_multiplicity."""
     m = max_multiplicity
-    return cx.mu_abs(k).clamp(max=m) * (m + 1) + cx.eps(k).abs().clamp(max=m)
+    return cx.mu(k).clamp(max=m) * (m + 1) + cx.kappa(k).abs().clamp(max=m)
 
 
 def readout(cx: MuLefschetzComplex, h: Features, how: Literal["sum", "mean"] = "sum") -> Tensor:

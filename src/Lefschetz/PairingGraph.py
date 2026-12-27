@@ -1,4 +1,4 @@
-"""Pairing graphs Gamma_k: where one level of a pooling layer may pair cells (notes, Section 2.2)."""
+"""Pairing graphs for consecutive cell dimensions."""
 
 from __future__ import annotations
 
@@ -9,25 +9,36 @@ from torch import Tensor
 
 from .MuLefschetzComplex import MuLefschetzComplex
 
+PairingRule = Literal["mu", "kappa", "eps"]
+
+
+def canonical_rule(rule: PairingRule) -> Literal["mu", "kappa"]:
+    """Accept the old 'eps' spelling for the integer boundary ablation."""
+    if rule == "eps":
+        return "kappa"
+    if rule in ("mu", "kappa"):
+        return rule
+    raise ValueError(f"unknown rule {rule!r}")
+
 
 class PairingGraph:
-    """Gamma_k for one level of one pooling layer, over a whole batch.
+    """A batch of pairing graphs at a single level.
 
-    Level k pairs (k-1)-cells with k-cells. Cells keep their ids in the complex;
-    nothing is renumbered.
+    Code level k pairs (k-1)-cells with k-cells, hence corresponds to the
+    manuscript's Gamma_{k-1}. Cells keep their ids in the complex.
 
     - Dual (k >= 2): nodes are the k-cells, links are (k-1)-cells. A (k-1)-cell is
       an interior link x - y if its available cofaces are exactly two cells x != y,
-      each with |mu| = 1, and a ground link x - o if its only available coface is x,
-      with |mu| = 1. Other (k-1)-cells (branching, glued twice to one cell, or with
+      each with mu = 1, and a ground link x - o if its only available coface is x,
+      with mu = 1. Other (k-1)-cells (branching, glued twice to one cell, or with
       no available coface) are not links.
     - Primal (k = 1): nodes are the 0-cells, links are the available 1-cells with
-      two distinct endpoints, each with |mu| = 1. Loops are not links, and there
+      two distinct endpoints, each with mu = 1. Loops are not links, and there
       are no ground links.
 
     A k-cell is available unless it was matched at level k + 1. With the default
     mu rule, rooted spanning forests taken top-down give a mu-acyclic matching
-    (Forest lemma). The eps rule tests eligibility on the integer boundary.
+    (Forest lemma). The kappa rule tests eligibility on the integer boundary.
 
     Attributes
     ----------
@@ -37,7 +48,7 @@ class PairingGraph:
     link_dim:  dimension of the links (1 if primal, else k - 1).
     num_nodes: number of node_dim-cells in the complex.
     node_mask: (num_nodes,) bool; False for k-cells matched at level k + 1, which
-               are not nodes of Gamma_k.
+               are not nodes of Gamma_{k-1}.
     links:     (L,) cell ids of the links, increasing.
     ends:      (L, 2) node ids of each link's endpoints, with ends[:, 0] < ends[:, 1];
                ends[:, 1] = -1 for a ground link.
@@ -83,16 +94,16 @@ class PairingGraph:
         cx: MuLefschetzComplex,
         k: int,
         available: Tensor | None = None,
-        rule: Literal["mu", "eps"] = "mu",
+        rule: PairingRule = "mu",
     ) -> PairingGraph:
-        """Gamma_k of cx, on cx's device.
+        """Gamma_{k-1} of cx, on cx's device.
 
         available: (num_cells[k],) bool, False for the k-cells matched at level
                    k + 1; None if all are available.
-        rule:      'mu' (ours) counts incidences by |mu|. 'eps' (ablation) ignores
-                   incidences with eps = 0 and counts the others by |eps|.
+        rule:      'mu' (ours) counts incidences by mu. 'kappa' (ablation) ignores
+                   incidences with kappa = 0 and uses |kappa| otherwise.
                    This choice affects matching eligibility. Message passing
-                   still uses both |mu| and |eps| on the stored incidences.
+                   still uses both mu and |kappa| on the stored incidences.
 
         Cost: O(nnz of block k), and one host synchronisation (the number of links).
         """
@@ -103,14 +114,12 @@ class PairingGraph:
         if available is None:
             available = torch.ones(cx.num_cells[k], dtype=torch.bool, device=device)
         present = available[rows]
-        if rule == "mu":
-            weight = cx.mu_abs(k)
-        elif rule == "eps":
-            eps = cx.eps(k)
-            present = present & (eps != 0)
-            weight = eps.abs()
+        if canonical_rule(rule) == "mu":
+            weight = cx.mu(k)
         else:
-            raise ValueError(f"unknown rule {rule!r}")
+            kappa = cx.kappa(k)
+            present = present & (kappa != 0)
+            weight = kappa.abs()
 
         primal = k == 1
         if primal:  # links are 1-cells (rows), nodes are 0-cells (cols)
@@ -147,9 +156,9 @@ class PairingGraph:
         return self.ends[:, 1] < 0
 
     def signs(self, cx: MuLefschetzComplex) -> Tensor:
-        """(L, 2) eps between each link and its endpoints (0 for the ground)."""
-        eps = cx.eps(self.level)
-        return torch.where(self.entry >= 0, eps[self.entry.clamp(min=0)], 0)
+        """(L, 2) kappa between each link and its endpoints (0 for the ground)."""
+        kappa = cx.kappa(self.level)
+        return torch.where(self.entry >= 0, kappa[self.entry.clamp(min=0)], 0)
 
     def __repr__(self) -> str:
         kind = "primal" if self.primal else "dual"

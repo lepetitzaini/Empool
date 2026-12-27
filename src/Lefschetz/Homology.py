@@ -1,6 +1,6 @@
 """Homology of (L, mu) over Q, Z_p and Z, for checks and tests (notes, Section 1). Not used by the model.
 
-The boundary over Z is eps = mu+ - mu-, and over Z_2 it is kappa = |mu| mod 2 = eps mod 2.
+The boundary over Z is kappa = mu+ - mu-. Over Z/2 it is kappa mod 2 = mu mod 2.
 For a complex with boundary maps d_k (k-cells to (k-1)-cells):
 
     beta_k(F)  = n_k - rank_F d_k - rank_F d_(k+1)
@@ -46,10 +46,10 @@ def unbatch(cx: MuLefschetzComplex) -> list[MuLefschetzComplex]:
 
 
 def boundary(cx: MuLefschetzComplex, k: int) -> np.ndarray:
-    """eps_k as a dense (n_k, n_(k-1)) int64 array (rows: k-cells)."""
+    """kappa_k as a dense (n_k, n_(k-1)) int64 array (rows: k-cells)."""
     out = np.zeros((cx.num_cells[k], cx.num_cells[k - 1]), dtype=np.int64)
     rows, cols = cx.mu_index[k].cpu().numpy()
-    np.add.at(out, (rows, cols), cx.eps(k).cpu().numpy())
+    np.add.at(out, (rows, cols), cx.kappa(k).cpu().numpy())
     return out
 
 

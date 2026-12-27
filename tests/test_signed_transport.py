@@ -55,7 +55,7 @@ def cancel_unit(block, row, col):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_eps_pivot_reached_from_six_triangles(reverse):
+def test_kappa_pivot_reached_from_six_triangles(reverse):
     facets = [(0, 1, 2), (0, 1, 3), (0, 1, 4), (0, 1, 5), (0, 2, 3), (1, 3, 4)]
     cx, cells = simplicial_complex(facets)
     ids = {tuple(cell): i for rank in cells for i, cell in enumerate(rank.tolist())}
@@ -73,14 +73,18 @@ def test_eps_pivot_reached_from_six_triangles(reverse):
     entry = (rows == child) & (cols == pivot)
     counts = mid.mu_plus[2][entry].item(), mid.mu_minus[2][entry].item()
     assert counts == ((1, 2) if reverse else (2, 1))
+    assert mid.mu(2)[entry].item() == 3
+    assert mid.kappa(2)[entry].item() == (-1 if reverse else 1)
+    assert mid.kappa_mod2(2)[entry].item() == 1
+    assert pivot in PairingGraph.build(mid, 2, rule="kappa").links.tolist()
     assert pivot not in PairingGraph.build(mid, 2, rule="mu").links.tolist()
 
-    out = reduce_tree(mid, 2, survivor, [pivot], "eps").complex
+    out = reduce_tree(mid, 2, survivor, [pivot], "kappa").complex
     np.testing.assert_array_equal(boundary(out, 2), cancel_unit(boundary(mid, 2), child, pivot))
     assert homology_z(cx) == homology_z(mid) == homology_z(out)
 
 
-@pytest.mark.parametrize("rule", ["mu", "eps"])
+@pytest.mark.parametrize("rule", ["mu", "kappa"])
 @pytest.mark.parametrize("root", [0, 1])
 def test_primal_contraction_with_a_reversed_vertex(rule, root):
     raw, _ = simplicial_complex([[0, 1, 2]])

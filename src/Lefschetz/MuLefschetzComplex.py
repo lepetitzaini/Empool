@@ -1,7 +1,8 @@
-"""Lefschetz complexes over Z2, stored through their signed multiplicity mu = (mu+, mu-)."""
+"""Integer Lefschetz complexes enriched with incidence multiplicities."""
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Iterable, Mapping
 
 import torch
@@ -9,7 +10,7 @@ from torch import Tensor
 
 
 class MuLefschetzComplex:
-    """A Lefschetz complex over Z2 with signed multiplicity mu = (mu+, mu-), or a batch of them.
+    """A mu-enriched Lefschetz complex over Z, or a batch of such complexes.
 
     Raw incidence counts may use either basis sign for each cell, including a
     vertex. Reversing a cell swaps the two counts on every incidence with it,
@@ -17,9 +18,11 @@ class MuLefschetzComplex:
 
     Cells are numbered within their dimension: the k-cells are 0, ..., num_cells[k] - 1.
     For each k = 1..d, mu_index[k] is a (2, nnz) tensor listing the pairs (tau, sigma)
-    of a k-cell tau and a (k-1)-cell sigma with |mu|(tau, sigma) > 0, sorted by
+    of a k-cell tau and a (k-1)-cell sigma with mu(tau, sigma) > 0, sorted by
     (tau, sigma) and without repeats; mu_plus[k] and mu_minus[k] hold the two counts.
-    kappa = |mu| mod 2 and eps = mu+ - mu- are derived, never stored.
+    The multiplicity mu = mu+ + mu- and signed incidence kappa = mu+ - mu-
+    are derived from these counts. Even if kappa vanishes, a pair with positive
+    multiplicity stays in the support. The mod-two boundary is kappa_mod2.
 
     vertex_support(k) lists distinct (k-cell, current vertex) pairs in sorted COO
     order. Vertices support themselves and edges use mu_index[1], so a loop
@@ -95,17 +98,27 @@ class MuLefschetzComplex:
 
     # ----------------------------------------------------------- derived maps
 
-    def mu_abs(self, k: int) -> Tensor:
-        """|mu| = mu+ + mu-, on the entries of mu_index[k]."""
+    def mu(self, k: int) -> Tensor:
+        """Incidence multiplicities mu+ + mu- in the order of mu_index[k]."""
         return self.mu_plus[k] + self.mu_minus[k]
 
-    def eps(self, k: int) -> Tensor:
-        """eps = mu+ - mu- (incidence over Z), on the entries of mu_index[k]; can be 0."""
+    def kappa(self, k: int) -> Tensor:
+        """Signed integer incidences mu+ - mu-. Use kappa_mod2 for parity."""
         return self.mu_plus[k] - self.mu_minus[k]
 
-    def kappa(self, k: int) -> Tensor:
-        """kappa = |mu| mod 2 (incidence over Z2), on the entries of mu_index[k]."""
-        return self.mu_abs(k) % 2
+    def kappa_mod2(self, k: int) -> Tensor:
+        """Incidences over Z/2, including zeros on the stored support."""
+        return self.kappa(k) % 2
+
+    def mu_abs(self, k: int) -> Tensor:
+        """Deprecated alias for mu(k)."""
+        warnings.warn("Use mu(k) instead of mu_abs(k)", DeprecationWarning, stacklevel=2)
+        return self.mu(k)
+
+    def eps(self, k: int) -> Tensor:
+        """Deprecated alias for kappa(k)."""
+        warnings.warn("Use kappa(k) instead of eps(k)", DeprecationWarning, stacklevel=2)
+        return self.kappa(k)
 
     def sparse(self, k: int, values: Tensor) -> Tensor:
         """Values aligned with mu_index[k], as a sparse (num_cells[k], num_cells[k-1]) matrix."""
@@ -234,13 +247,11 @@ class MuLefschetzComplex:
     # ------------------------------------------------------------- validation
 
     def validate(self) -> None:
-        """Raise ValueError unless the data is canonical and satisfies (M1)-(M3).
+        """Validate the sparse incidence data and the integer chain condition.
 
-        (M1) holds by construction and (M2) by definition of kappa. Checked here:
-        shapes and dtypes, graph ids, index ranges, sorted entries without repeats,
-        |mu| > 0 on every entry, no incidence between different graphs, and (M3):
-        eps_{k+1} eps_k = 0. Synchronises with the device: meant for input
-        conversion and debug mode, not for every layer.
+        Nonnegative counts imply mu >= abs(kappa) and mu = kappa modulo two.
+        Check positive multiplicity on stored pairs, canonical indices, graph
+        membership and kappa_{k+1} kappa_k = 0. This synchronises the device.
         """
         d, n = self.dim, self.num_cells
         _check(d >= 0, "num_cells is empty")
@@ -284,7 +295,7 @@ class MuLefschetzComplex:
                 f"mu_index[{k}]: column out of range",
             )
             _check(bool((p >= 0).all() and (m >= 0).all()), f"mu[{k}]: negative count")
-            _check(bool((p + m > 0).all()), f"mu[{k}]: stored entry with |mu| = 0")
+            _check(bool((p + m > 0).all()), f"mu[{k}]: stored entry with mu = 0")
             key = rows * n[k - 1] + cols
             _check(bool((key[1:] > key[:-1]).all()), f"mu_index[{k}] must be sorted, without repeats")
             _check(
@@ -292,7 +303,7 @@ class MuLefschetzComplex:
                 f"mu[{k}]: incidence between cells of different graphs",
             )
         for k in range(1, d):
-            _check(self._boundary_squared_is_zero(k), f"(M3) fails: eps_{k + 1} eps_{k} != 0")
+            _check(self._boundary_squared_is_zero(k), f"integer boundary fails: kappa_{k + 1} kappa_{k} != 0")
         for k, block in self.vertex_index.items():
             _check(2 <= k <= d, f"unexpected vertex_index dimension {k}")
             _check(block.dtype == torch.long and block.device == self.device and block.ndim == 2
@@ -306,11 +317,11 @@ class MuLefschetzComplex:
                    f"vertex_index[{k}]: cell and vertex belong to different graphs")
 
     def _boundary_squared_is_zero(self, k: int) -> bool:
-        """(M3) for the blocks k+1 and k, in exact integer arithmetic.
+        """Check the chain condition for blocks k+1 and k over Z.
 
         Joins every entry (a, b) of block k+1 with the entries (b, c) of block k,
         which are contiguous because blocks are sorted by row, then sums the
-        products eps(a, b) eps(b, c) per pair (a, c).
+        products kappa(a, b) kappa(b, c) per pair (a, c).
         """
         up, low = self.mu_index[k + 1], self.mu_index[k]
         counts = torch.bincount(low[0], minlength=self.num_cells[k])
@@ -327,7 +338,7 @@ class MuLefschetzComplex:
         key = up[0][i] * self.num_cells[k - 1] + low[1][j]
         _, group = torch.unique(key, return_inverse=True)
         sums = torch.zeros(int(group.max()) + 1, dtype=torch.long, device=up.device)
-        sums.index_add_(0, group, self.eps(k + 1)[i] * self.eps(k)[j])
+        sums.index_add_(0, group, self.kappa(k + 1)[i] * self.kappa(k)[j])
         return bool((sums == 0).all())
 
 
@@ -350,7 +361,7 @@ def vertex_pairs(cell: Tensor, vertex: Tensor, num_vertices: int) -> Tensor:
 def coalesce_mu(
     index: Tensor, plus: Tensor, minus: Tensor, num_cols: int
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Canonical form of one block: sort by (row, col), sum repeated pairs, drop |mu| = 0.
+    """Canonical form of one block: sort by (row, col), sum repeated pairs, drop mu = 0.
 
     For building blocks from unsorted data (input conversion, transport).
     num_cols is the number of (k-1)-cells. The output size depends on the data,

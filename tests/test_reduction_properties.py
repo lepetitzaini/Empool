@@ -20,15 +20,15 @@ def counts(cx, k):
     return block
 
 
-def check_cancellations(matching, reduced, geometric):
+def check_cancellations(matching, reduced, track_counts):
     """Eliminate pairs one at a time, with no use of forest roots or transport signs."""
     original = matching.complex
-    blocks = {k: counts(original, k) if geometric else boundary(original, k)
+    blocks = {k: counts(original, k) if track_counts else boundary(original, k)
               for k in range(1, original.dim + 1)}
     for k in range(original.dim, 0, -1):
         block = blocks[k]
         for low, high in matching.pairs(k).T.tolist():
-            if geometric:
+            if track_counts:
                 p, m = block
                 # Multiply the two signed path counts through the pivot in N[t]/(t²-1).
                 assert p[high, low] + m[high, low] == 1
@@ -49,7 +49,7 @@ def check_cancellations(matching, reduced, geometric):
                 blocks[k + 1][..., :, high] = 0
     for k, block in blocks.items():
         want = block[..., matching.critical(k).numpy(), :][..., matching.critical(k - 1).numpy()]
-        got = counts(reduced, k) if geometric else boundary(reduced, k)
+        got = counts(reduced, k) if track_counts else boundary(reduced, k)
         np.testing.assert_array_equal(got, want, err_msg=f"rank {k}")
 
 
@@ -85,7 +85,7 @@ def test_points_and_empty_padded_ranks_are_an_identity(dim, mode):
 
 
 @pytest.mark.parametrize("shape", ["multigraph", "projective", "tetrahedra"])
-@pytest.mark.parametrize("rule", ["mu", "eps"])
+@pytest.mark.parametrize("rule", ["mu", "kappa"])
 @pytest.mark.parametrize("seed", [17, 41, 89])
 def test_three_reductions_against_elementary_cancellation(shape, rule, seed, projective_plane):
     if shape == "multigraph":
@@ -96,7 +96,7 @@ def test_three_reductions_against_elementary_cancellation(shape, rule, seed, pro
     else:
         raw, _ = simplicial_complex([[0, 1, 2, 3], [0, 1, 2, 4]])
     rng = torch.Generator().manual_seed(seed)
-    cx = signed_input(raw, rng, mixed=rule == "eps")
+    cx = signed_input(raw, rng, mixed=rule == "kappa")
     cx.validate()
     for _ in range(3):
         sample = MatchingSampler(rule=rule)(cx, uniform_scores, probabilities=False, generator=rng)
@@ -104,7 +104,7 @@ def test_three_reductions_against_elementary_cancellation(shape, rule, seed, pro
         result = reduce(sample.matching)
         out = result.complex
         out.validate()
-        check_cancellations(sample.matching, out, geometric=rule == "mu")
+        check_cancellations(sample.matching, out, track_counts=rule == "mu")
         assert homology_z(out) == homology_z(raw)
         assert betti_numbers(out, 2) == betti_numbers(raw, 2)
         for k, n in enumerate(cx.num_cells):

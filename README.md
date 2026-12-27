@@ -66,6 +66,28 @@ data and sync the environment once on a compatible machine with shared
 storage. Run jobs from the same checkout with `uv run --no-sync` and the
 prepared cache. Recreate the environment on a new machine from `uv.lock`.
 
+## Incidence notation
+
+**Migration from 0.1.0.** The meaning of `cx.kappa(k)` has changed. Replace
+calls that expect binary values with `cx.kappa_mod2(k)`.
+
+| Quantity | Current accessor | Previous accessor |
+| --- | --- | --- |
+| Multiplicity $\mu = \mu^+ + \mu^-$ | `cx.mu(k)` | `cx.mu_abs(k)` |
+| Integer incidence $\kappa = \mu^+ - \mu^-$ | `cx.kappa(k)` | `cx.eps(k)` |
+| Incidence modulo two | `cx.kappa_mod2(k)` | `cx.kappa(k)` |
+
+All three tensors follow the order of `cx.mu_index[k]`. For example, a loop
+at a vertex has multiplicity two and signed incidence zero. The stored
+`mu_plus` and `mu_minus` counts are unchanged. The old `eps()` and `mu_abs()`
+methods remain available as deprecated aliases.
+
+Code level `k` pairs cells of dimensions `k-1` and `k`, corresponding to
+$\Gamma_{k-1}$ in the paper. Use `rule=mu` (the default) for unit
+multiplicity. The `rule=kappa` ablation uses unit absolute integer incidence
+and can accept pairs with multiplicity greater than one. The old `rule=eps`
+setting still works and shares the same run directories as `rule=kappa`.
+
 ## Development
 
 Run `uv lock` after editing dependencies. Commit `pyproject.toml` and

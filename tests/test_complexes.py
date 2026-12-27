@@ -19,9 +19,28 @@ def test_multigraph_keeps_loop_attachment_parallel_edges_and_isolate():
     np.testing.assert_array_equal(boundary(cx, 1), [[-1, 1, 0], [-1, 1, 0], [0, 0, 0]])
     assert cx.vertex_support(1).tolist() == [[0, 0, 1, 1, 2], [0, 1, 0, 1, 1]]
     assert (cx.mu_plus[1][-1].item(), cx.mu_minus[1][-1].item()) == (1, 1)
-    assert cx.kappa(1).tolist() == [1, 1, 1, 1, 0]
+    assert cx.mu(1).tolist() == [1, 1, 1, 1, 2]
+    assert cx.kappa(1).tolist() == [-1, 1, -1, 1, 0]
+    assert cx.kappa_mod2(1).tolist() == [1, 1, 1, 1, 0]
     assert PairingGraph.build(cx, 1).links.tolist() == [0, 1]
     assert homology_z(cx) == ([2, 2], [[], []])
+
+
+def test_incidence_accessors_recover_counts_with_cancellation():
+    index = {1: torch.tensor([[0, 0, 0], [0, 1, 2]])}
+    plus, minus = torch.tensor([1, 2, 4]), torch.tensor([4, 2, 0])
+    cx = MuLefschetzComplex([3, 1], index, {1: plus}, {1: minus})
+    cx.validate()
+    mu, kappa = cx.mu(1), cx.kappa(1)
+    assert mu.tolist() == [5, 4, 4]
+    assert kappa.tolist() == [-3, 0, 4]
+    assert torch.equal(cx.kappa_mod2(1), mu % 2)
+    assert torch.equal((mu + kappa) // 2, plus)
+    assert torch.equal((mu - kappa) // 2, minus)
+    with pytest.warns(DeprecationWarning, match="mu_abs"):
+        assert torch.equal(cx.mu_abs(1), mu)
+    with pytest.warns(DeprecationWarning, match="eps"):
+        assert torch.equal(cx.eps(1), kappa)
 
 
 def test_ring_bound_and_chords_control_which_cycles_are_filled():
@@ -91,7 +110,7 @@ def test_validation_distinguishes_integer_and_mod_two_boundaries():
     broken = MuLefschetzComplex(cx.num_cells, cx.mu_index, {**cx.mu_plus, 2: p}, {**cx.mu_minus, 2: m})
     product = boundary(broken, 2) @ boundary(broken, 1)
     assert np.any(product) and not np.any(product % 2)
-    with pytest.raises(ValueError, match="M3"):
+    with pytest.raises(ValueError, match="kappa_2 kappa_1"):
         broken.validate()
 
 

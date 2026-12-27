@@ -45,6 +45,7 @@ from torch import Tensor
 from .Datasets import Batch, Data, DatasetInfo, load, loader
 from .MatchingSampler import MatchingSample, ProbabilityRequest
 from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
+from .PairingGraph import PairingRule, canonical_rule
 from .RLOO import rloo_loss
 
 
@@ -54,7 +55,11 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
                    "log_t1_entropy"}
     if settings.get("block_layout", "auto") == "auto":
         operational.add("block_layout")  # preserve run IDs of existing configs
-    return {k: v for k, v in settings.items() if k not in operational}
+    experiment = {k: v for k, v in settings.items() if k not in operational}
+    # Existing run directories hash the integer ablation under its old name.
+    if experiment.get("rule") == "kappa":
+        experiment["rule"] = "eps"
+    return experiment
 
 
 @dataclass
@@ -84,7 +89,7 @@ class Config:
     gap: Optional[float] = 4.0
     span: Optional[float] = 30.0
     merge: float = 0.0
-    rule: str = "mu"                        # mu | eps
+    rule: PairingRule = "mu"                # mu | kappa
     sampler_dtype: str = "float64"          # float64 | float32
     learn_scores: bool = True
     # estimator (notes, Section 2.6)
@@ -125,6 +130,7 @@ class Config:
     block_layout: str = "auto"              # auto | component | graph
 
     def __post_init__(self) -> None:
+        self.rule = canonical_rule(self.rule)
         if self.block_layout not in ("auto", "graph", "component"):
             raise ValueError(f"unknown block_layout {self.block_layout!r}")
         if self.eval_mode not in ("map", "sample"):
