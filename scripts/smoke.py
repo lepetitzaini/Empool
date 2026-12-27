@@ -22,7 +22,7 @@ from Lefschetz.Reduction import reduce
 from Lefschetz.Training import Config, Stats, build_model, train_step
 
 
-def run(d, device, steps, estimator):
+def run(d, device, steps, estimator, message_passing="cellular"):
     torch.manual_seed(127)
     examples = [
         simplicial_complex([tuple(range(d + 1))])[0],
@@ -33,7 +33,7 @@ def run(d, device, steps, estimator):
     cx = MuLefschetzComplex.disjoint_union(examples)
     batch = Batch(cx, [None] * (d + 1), torch.tensor([[0.], [1.]]), torch.arange(2)).to(device)
     cfg = Config(channels=16, pools=2, copies=4, device=str(device), jk="last",
-                 estimator=estimator, rule="mu")
+                 estimator=estimator, rule="mu", message_passing=message_passing)
     model = build_model(cfg, info).to(device).train()
     optimizer = torch.optim.Adam(model.parameters(), lr=0.003)
     history = []
@@ -82,6 +82,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:0, etc.")
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--estimator", choices=("rb", "mc", "rloo"), default="rloo")
+    parser.add_argument("--message-passing", choices=("cellular", "flow", "flow_unit"), default="cellular")
     args = parser.parse_args()
     device = torch.device(args.device)
     if args.steps < 2:
@@ -89,12 +90,12 @@ if __name__ == "__main__":
     if device.type == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA requested but unavailable in this Python environment.")
     torch.set_num_threads(1)
-    print("PyTorch", torch.__version__, "device", device, "estimator", args.estimator, flush=True)
+    print("PyTorch", torch.__version__, "device", device, "estimator", args.estimator, args.message_passing, flush=True)
     if device.type == "cuda":
         print(torch.cuda.get_device_name(device))
         torch.cuda.reset_peak_memory_stats(device)
     for dim in (1, 2, 3):
-        run(dim, device, args.steps, args.estimator)
+        run(dim, device, args.steps, args.estimator, args.message_passing)
     if device.type == "cuda":
         print(f"Peak PyTorch allocation {torch.cuda.max_memory_allocated(device) / 2**20:.1f} MiB")
     print("PASS  Two sampled reductions, finite gradients and preserved integral homology on toy inputs.")

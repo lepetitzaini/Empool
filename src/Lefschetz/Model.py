@@ -22,6 +22,7 @@ import torch
 from torch import Tensor, nn
 
 from .Backbone import Backbone, CellEmbedding, readout
+from .FlowMP import FlowBackbone, FlowState, MessagePassing, check_message_passing
 from .FeaturePooling import FeaturePooling
 from .MatchingSampler import MatchingSample, MatchingSampler, ProbabilityRequest
 from .MuLefschetzComplex import MuLefschetzComplex
@@ -150,6 +151,8 @@ class EmpoolNet(nn.Module):
         head_layers: Linear layers of the head.
         dropout: in the backbone's MLPs and the head.
         max_multiplicity: clamp of (mu, |kappa|) in the incidence embeddings.
+        message_passing: "cellular" (default), "flow" or "flow_unit" after each pool.
+            Both flow modes assume original regular CW inputs and mu-matchings.
         one_sample: "rb" or "mc" uses one main trajectory and auxiliary forests in
             training. Use one_sample_loss on the per-graph losses and output samples.
         gate, gap, span, merge, rule, scorer_layers, pool_layers, sampler_dtype, learn_scores,
@@ -182,6 +185,7 @@ class EmpoolNet(nn.Module):
         pooling: bool = True,
         score_mode: ScoreMode = "coupled",
         one_sample: Optional[OneSampleMode] = None,
+        message_passing: MessagePassing = "cellular",
         **sampler_options,
     ) -> None:
         super().__init__()
@@ -190,6 +194,8 @@ class EmpoolNet(nn.Module):
                 raise ValueError("one_sample requires 'rb' or 'mc' and gate='none'")
             sampler_options["fallback"] = None
         self.one_sample = one_sample
+        check_message_passing(message_passing, rule, pools, block_layers)
+        self.message_passing = message_passing
         if jk not in ("cat", "last"):
             raise ValueError(f"unknown jk {jk!r}")
         if readout not in ("sum", "mean"):
@@ -204,7 +210,12 @@ class EmpoolNet(nn.Module):
                         sampler_dtype, learn_scores, score_mode, **sampler_options)
             for _ in range(pools if pooling else 0)
         ])
-        self.blocks = nn.ModuleList([Backbone(dim, channels, block_layers, max_multiplicity, dropout) for _ in range(pools)])
+        self.blocks = nn.ModuleList([
+            Backbone(dim, channels, block_layers, max_multiplicity, dropout)
+            if message_passing == "cellular" else
+            FlowBackbone(dim, channels, block_layers, dropout, unit=message_passing == "flow_unit")
+            for _ in range(pools)
+        ])
         stages = pools + 1 if jk == "cat" else 1
         width = stages * (dim + 1) * channels
         widths = [width] + [channels] * (head_layers - 1) + [out_channels]
@@ -265,12 +276,21 @@ class EmpoolNet(nn.Module):
         probabilities = require_probabilities or None
         if probabilities is None and self.training and self.needs_one_sample:
             probabilities = self.one_sample
+        flow = None
+        if self.message_passing != "cellular" and not self.pools:
+            graph = FlowState(cx).graph()
         for i, block in enumerate(self.blocks):
             if self.pools:
                 cx, h, sample = self.pools[i](cx, h, mode, probabilities=probabilities, generator=generator,
                                               copies=copies if i == 0 else 1)
                 samples.append(sample)
-            h = block(cx, h)
+                if self.message_passing != "cellular":
+                    # The first sample contains the repeated original batch.
+                    if flow is None:
+                        flow = FlowState(sample.matching.complex)
+                    flow.advance(sample.matching, cx)
+                    graph = flow.graph()
+            h = block(cx if self.message_passing == "cellular" else graph, h)
             sizes.append(list(cx.num_cells))
             if self.jk == "cat":
                 reads.append(readout(cx, h, self.readout))

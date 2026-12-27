@@ -127,6 +127,48 @@ produce different samples. The target law is unchanged. Existing default
 run directories are preserved. Use a fresh output directory for timing
 or training comparisons across versions.
 
+## Implicit flow message passing
+
+Set `message_passing=flow` to use FlowMP after each pooling stage. The
+encoder stays cellular. The default `cellular` keeps previous run IDs
+and checkpoints. Use `flow_unit` for an ablation with unit arrow weights.
+All three settings work with the existing estimator options.
+
+```sh
+uv run --no-sync python scripts/smoke.py --estimator rb --message-passing flow
+# After syncing the CUDA environment and preparing molhiv
+uv run --no-sync python scripts/gpu_check.py configs/molhiv.yaml estimator=rb message_passing=flow device=cuda steps=20
+uv run --no-sync python scripts/train.py configs/molhiv.yaml estimator=rb message_passing=flow device=cuda
+```
+
+Start from a finite regular CW complex and use `rule=mu`. FlowMP checks
+for unit input facet multiplicities, which alone cannot certify regularity.
+A self-loop in the original input violates this assumption. Loops created by
+a reduction are supported. Each forward pass tracks the roles of eliminated
+cells and recovers the cumulative matching on the original facets by
+degree-one peeling. Later pairs can be nonincident in the original input.
+
+The quotient DAG keeps one arrow per original strict face relation between
+distinct blocks, including parallel arrows. Given projected survivor features
+`H`, the sparse sweep applies `E.T @ (I - A)^(-1) @ E - I` to `H` by
+topological substitution. It includes paths through other survivors and
+excludes identity paths. The first-order backward pass sweeps in reverse.
+Neither pass constructs the inverse or enumerates paths.
+
+In `flow`, a learned sigmoid gate per original source and target dimension
+pair is divided by the number of outgoing arrows of the source block.
+Each rank has its own residual MLP update. In `flow_unit`, raw path counts
+can grow quickly. To test other parametrizations, pass one scalar per arrow
+to `FlowGraph.messages(H, weights)` in the order of `graph.src` and
+`graph.dst`. Feature rows follow rank order, then pooled cell order.
+
+The schedule is reused across the message-passing layers within each
+block. For B blocks, A stored arrows and F channels, each sweep costs
+O((B + A) F). This excludes strict face construction, matching recovery
+and sorting. These use device tensors with some host synchronization for
+variable sizes, peeling progress and wave widths. Deep paths require more
+sequential waves.
+
 ## Incidence notation
 
 **Migration from 0.1.0.** The meaning of `cx.kappa(k)` has changed. Replace
