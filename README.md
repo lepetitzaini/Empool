@@ -66,6 +66,41 @@ data and sync the environment once on a compatible machine with shared
 storage. Run jobs from the same checkout with `uv run --no-sync` and the
 prepared cache. Recreate the environment on a new machine from `uv.lock`.
 
+## One-sample training
+
+Use `estimator=rb` for the root-marginalized estimator. The existing YAML
+files still default to RLOO. After syncing the desired environment, try
+
+```sh
+uv run --no-sync python scripts/smoke.py --estimator rb
+# With CUDA and a prepared dataset
+uv run --no-sync python scripts/gpu_check.py configs/molhiv.yaml estimator=rb device=cuda steps=20
+uv run --no-sync python scripts/train.py configs/molhiv.yaml estimator=rb device=cuda
+```
+
+At each level, the main history determines the pairing graph and scores once.
+Parallel cycle popping draws two independent forests on this graph. Only the
+main draw changes the next graph, enters the reduction and routes features.
+For each auxiliary component without the fixed outside root, replace its
+sampled root score by the log-sum-exp over all possible roots. This includes
+isolated vertices. Keep all selected auxiliary link scores. Use `estimator=mc`
+to keep the sampled auxiliary roots instead, with the same sampling budget.
+
+Both modes set training `copies=1`. Evaluation uses no auxiliary forests
+and still supports `eval_copies`. Neither mode computes an exact partition
+function or uses the dense fallback. The sampler raises if it exhausts
+`max_rounds`. Leave `entropy_weight`, `ratio_weight` and `log_t1_entropy`
+off because these require exact statistics.
+
+For a custom loop, build `EmpoolNet(..., one_sample="rb")` and pass the
+unreduced per-graph losses and `out.samples` to `Lefschetz.one_sample_loss`.
+Its value equals the mean loss. Its backward adds the score gradient from
+each block. The default baseline averages the other graphs' detached losses
+(zero for a singleton). This assumes independent draws and no cross-graph
+mixing after sampling. A custom baseline must be independent of the graph's
+draws given its inputs. The returned `sample.score_delta` is a surrogate
+term and cannot be used as a normalized log probability.
+
 ## Incidence notation
 
 **Migration from 0.1.0.** The meaning of `cx.kappa(k)` has changed. Replace

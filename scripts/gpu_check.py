@@ -1,6 +1,6 @@
 """Bring-up check on a GPU: correctness guards, sampler precision, step time and peak memory.
 
-    python scripts/gpu_check.py configs/zinc.yaml
+    python scripts/gpu_check.py configs/zinc.yaml estimator=rb
     python scripts/gpu_check.py configs/peptides-func.yaml device=cuda:1 steps=30
 
 Prints:
@@ -10,6 +10,7 @@ Prints:
      sampler (consumer GPUs run float64 at 1/32-1/64 of the float32 rate);
   4. median step time and peak memory for copies S = 4 and 8, with each sampler precision, at the
      config's batch size: whether S = 8 fits, and what float32 would save.
+For rb and mc, skip exact diagnostics and measure one training trajectory.
 The datasets must be prepared already (scripts/prepare_data.py).
 """
 import os
@@ -68,7 +69,9 @@ def main(argv: list[str]) -> None:
     print(f"guards: deterministic eval and {check.steps} checked training steps: ok")
 
     # 3. precision of the first pooling layer's probabilities, same MAP matchings
-    if model.pools:
+    if model.one_sample is not None:
+        print(f"{model.one_sample}: skipping exact log P and entropy diagnostics")
+    elif model.pools:
         model.eval()
         pool = model.pools[0]
         with torch.no_grad():

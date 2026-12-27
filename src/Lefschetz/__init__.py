@@ -5,6 +5,7 @@ from .Reduction import Reduction, reduce
 from .MatchingSampler import MatchingSampler, MatchingSample, ForestLevel
 from .Scorer import Scorer
 from .FeaturePooling import FeaturePooling, sources
+from .OneSample import one_sample_loss
 from .RLOO import RLOOLoss, rloo_loss
 from .Backbone import Backbone, CellularLayer, CellEmbedding, readout
 from .Model import EmpoolLayer, EmpoolNet, Output, TrainabilityCheck, check_deterministic, count_parameters

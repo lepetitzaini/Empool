@@ -3,6 +3,8 @@
     from Lefschetz.Training import Config, fit
     summary = fit(Config(dataset="zinc", seed=0, device="cuda"))
 
+"rb" and "mc" use one downstream trajectory with an independent auxiliary forest per
+conditional law. "rb" integrates out its roots. Both require ungated, unregularised training.
 T1 ("rloo") and T3 ("value") differentiate the sampled forest law with leave-one-out REINFORCE.
 T3 also differentiates the loss through the value gates. T2 ("magic") uses one draw and the gate gradient alone.
 Unregularised T1 computes only the forest scores needed by RLOO. Set log_t1_entropy=True
@@ -46,6 +48,7 @@ from .Datasets import Batch, Data, DatasetInfo, load, loader
 from .MatchingSampler import MatchingSample, ProbabilityRequest
 from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
 from .PairingGraph import PairingRule, canonical_rule
+from .OneSample import one_sample_loss
 from .RLOO import rloo_loss
 
 
@@ -93,7 +96,7 @@ class Config:
     sampler_dtype: str = "float64"          # float64 | float32
     learn_scores: bool = True
     # estimator (notes, Section 2.6)
-    estimator: str = "rloo"                 # rloo (T1) | magic (T2) | value (T3)
+    estimator: str = "rloo"                 # rb | mc | rloo (T1) | magic (T2) | value (T3)
     copies: int = 4                         # T1/T3 training draws (>= 2 with RLOO). T2 always uses one.
     entropy_weight: float = 0.0
     ratio_weight: float = 0.0
@@ -131,6 +134,10 @@ class Config:
 
     def __post_init__(self) -> None:
         self.rule = canonical_rule(self.rule)
+        if self.estimator in ("rb", "mc"):
+            if self.entropy_weight or self.ratio_weight or self.log_t1_entropy:
+                raise ValueError("rb and mc do not compute exact entropy or expected retention")
+            self.copies = 1
         if self.block_layout not in ("auto", "graph", "component"):
             raise ValueError(f"unknown block_layout {self.block_layout!r}")
         if self.eval_mode not in ("map", "sample"):
@@ -174,12 +181,13 @@ class Config:
 
 
 def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
-    if cfg.estimator not in ("rloo", "magic", "value"):
+    if cfg.estimator not in ("rb", "mc", "rloo", "magic", "value"):
         raise ValueError(f"unknown estimator {cfg.estimator!r}")
     return EmpoolNet(
         info.dim, info.in_channels, info.out_channels, channels=cfg.channels, encoder_layers=cfg.encoder_layers,
         pools=cfg.pools, block_layers=cfg.block_layers, jk=cfg.jk, readout=cfg.readout, head_layers=cfg.head_layers,
-        dropout=cfg.dropout, max_multiplicity=cfg.max_multiplicity, gate="none" if cfg.estimator == "rloo" else cfg.estimator,
+        dropout=cfg.dropout, max_multiplicity=cfg.max_multiplicity, gate=cfg.estimator if cfg.estimator in ("magic", "value") else "none",
+        one_sample=cfg.estimator if cfg.estimator in ("rb", "mc") else None,
         gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
         pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,
         pooling=cfg.pooling, score_mode=cfg.score_mode, block_layout=cfg.block_layout,
@@ -299,13 +307,16 @@ def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, s
     if copies < (2 if rloo else 1):
         raise ValueError(f"copies = {copies} is too small for estimator {cfg.estimator!r}")
     has_regularizers = bool(cfg.entropy_weight or cfg.ratio_weight)
-    request: ProbabilityRequest = rloo or has_regularizers
+    request: ProbabilityRequest = model.one_sample if model.needs_one_sample else rloo or has_regularizers
     if rloo and not has_regularizers and all(p.gate == "none" for p in model.pools):
         request = "rloo_entropy" if cfg.log_t1_entropy else "rloo"
     out = model(cx, batch.x, copies=copies, require_probabilities=request)
     y = batch.y if copies == 1 else batch.y.repeat(copies, 1)
     loss = per_graph_loss(out.prediction, y, info.loss)
-    if rloo:
+    if model.needs_one_sample:
+        surrogate = one_sample_loss(loss, out.samples)
+        stats.add("objective", loss.detach().mean(), B)
+    elif rloo:
         result = rloo_loss(loss, out.samples, copies, cfg.entropy_weight, cfg.ratio_weight, cfg.ratio_target)
         surrogate = result.surrogate
         stats.add("objective", result.objective, B)

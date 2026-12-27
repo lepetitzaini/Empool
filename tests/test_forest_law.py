@@ -138,3 +138,55 @@ def test_score_only_conditional_logdet_and_gradient_against_enumeration(pairing)
         else:
             torch.testing.assert_close(level.entropy[0], -(logp.exp() * logp).sum())
             assert not level.entropy.requires_grad
+
+
+def test_one_sample_exact_gradient_and_covariance(pairing):
+    """Exhaust every main/auxiliary pair, including root-dependent direct losses."""
+    from types import SimpleNamespace
+
+    from Lefschetz.OneSample import one_sample_loss, score_difference
+
+    _, _, graph, a, b, forests = pairing
+    logits = log_weights(forests, a, b)
+    p = logits.detach().softmax(0)
+    expected = (logits.softmax(0) * logits.sin()).sum()
+    exact = torch.cat(torch.autograd.grad(expected, (a, b)))
+
+    # Give each pair separate score parameters to read all gradient samples
+    # from one backward pass, without Monte Carlo error.
+    count, n = forests.parents.shape
+    i, j = torch.cartesian_prod(torch.arange(count), torch.arange(count)).T
+    batch = i.numel()
+    nodes = torch.arange(n * batch).view(batch, n)
+    offsets = torch.arange(batch)[:, None] * graph.num_links + nodes.numel()
+    node_graph = torch.arange(batch).repeat_interleave(n)
+
+    def choices(index):
+        parent = forests.parents[index]
+        return torch.where(parent == -1, nodes, offsets + parent).flatten()
+
+    roots = forests.roots[j]
+    labels = torch.where(roots == -1, nodes.numel(), nodes[:, :1] + roots).flatten()
+    weight = p[i] * p[j]
+    cov = []
+    for root in (None, labels):
+        x = a.detach().repeat(batch, 1).requires_grad_()
+        y = b.detach().repeat(batch, 1).requires_grad_()
+        logw = torch.cat([x.flatten(), y.flatten()])
+        delta = score_difference(logw, choices(i), choices(j), root, node_graph, batch)
+        main_score = logw[choices(i)].view(batch, n).sum(1)
+        if root is not None:
+            used = forests.link_dest != -2
+            same = (used[:, None] == used[None, :]).all(-1)
+            marginal = logits.detach().expand(count, count).masked_fill(~same, -torch.inf).logsumexp(1)
+            torch.testing.assert_close(delta, logits[i] - marginal[j])
+        loss = main_score.sin()
+        surrogate = one_sample_loss(loss, [SimpleNamespace(score_delta=delta)], torch.zeros_like(loss))
+        torch.testing.assert_close(surrogate, loss.mean())
+        grad = torch.cat(torch.autograd.grad(batch * surrogate, (x, y)), dim=1)
+        torch.testing.assert_close(weight @ grad, exact, atol=1e-12, rtol=1e-10)
+        diff = grad - exact
+        cov.append((diff.T * weight) @ diff)
+    reduction = cov[0] - cov[1]
+    assert torch.linalg.eigvalsh(reduction).min() >= -1e-11
+    assert reduction.trace() > 0

@@ -370,3 +370,40 @@ def test_kappa_rule_resumes_legacy_eps_checkpoint(training_case):
     assert any("resumed" in line and "epoch 1" in line for line in messages)
     with pytest.raises(ValueError, match="incompatible.*rule"):
         fit(cfg.replace(name=run.name, rule="mu"), data)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("estimator", ["rb", "mc"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[
+    pytest.mark.cuda, pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")])])
+def test_one_sample_training_and_eval(training_case, estimator, device, monkeypatch):
+    from Lefschetz.MatchingSampler import MatchingSampler, _Blocks
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected auxiliary draw or dense solve")
+
+    monkeypatch.setattr(_Blocks, "for_links", forbidden)
+    monkeypatch.setattr(MatchingSampler, "_chain_rule", forbidden)
+    torch.manual_seed(17)
+    cfg, data = training_case
+    cfg = cfg.replace(estimator=estimator, pools=2, device=device)
+    batch = next(iter(loader(data, "train", 3))).to(device)
+    model = build_model(cfg, data.info).to(device).train()
+    assert cfg.copies == model.training_copies(4) == 1
+    seen = []
+    for pool in model.pools:
+        pool.register_forward_hook(lambda module, inputs, outputs: seen.append(outputs[2]))
+    stats = Stats()
+    value = train_step(model, batch, cfg, data.info, stats)
+    value.backward()
+    assert stats.mean()["copies"] == 1 and len(seen) == 2
+    assert all(s.score_delta.shape == (3,) and s.log_prob is None for s in seen)
+    gradients = [p.grad for p in model.pools[0].scorer.parameters() if p.grad is not None]
+    assert gradients and all(torch.isfinite(g).all() for g in gradients)
+    assert any(g.abs().sum() > 0 for g in gradients)
+
+    monkeypatch.setattr(MatchingSampler, "_paired_draw", forbidden)
+    model.eval()
+    with torch.no_grad():
+        out = model(batch.complex, batch.x, mode="sample", copies=2)
+    assert out.prediction.size(0) == 6 and all(s.score_delta is None for s in out.samples)

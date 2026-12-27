@@ -10,6 +10,7 @@ from torch import Tensor
 
 from .MorseMatching import MorseMatching, used_links
 from .MuLefschetzComplex import MuLefschetzComplex
+from .OneSample import OneSampleMode, score_difference
 from .PairingGraph import PairingGraph, PairingRule, canonical_rule
 
 Scores = Union[
@@ -17,8 +18,8 @@ Scores = Union[
     Callable[[int, PairingGraph], tuple[Tensor, Tensor]],
 ]
 
-# True preserves the public, exact probability API. The two RLOO requests omit gates.
-ProbabilityRequest = Union[bool, Literal["rloo", "rloo_entropy"]]
+# Score-only requests never expose their surrogate as a normalized likelihood.
+ProbabilityRequest = Union[bool, OneSampleMode, Literal["rloo", "rloo_entropy"]]
 
 
 class _RepeatedTop(NamedTuple):
@@ -57,6 +58,8 @@ class MatchingSampler:
     factored in dense batches grouped by size. The log determinant comes from Cholesky, and marginals and routing use entries of K.
     Ungated RLOO can request just the score term. Later conditional levels save Cholesky
     factors for the log determinant's backward.
+    Paired rb/mc sampling uses only cycle popping, never the dense fallback. Both
+    draws share the same conditioned scores, but only the main draw updates availability.
 
     Host synchronisations per level: one for the sizes; a few at each popping check (after
     rounds 1, 3, 7, 15, then every `check_every`, and when the switch is due); one per size
@@ -141,10 +144,14 @@ class MatchingSampler:
         probabilities: True gives exact likelihoods, entropy, marginals and routing. False
             only draws the matching. "rloo" returns the terms needed for ungated REINFORCE.
             "rloo_entropy" also reports detached, exact conditional entropies.
+            "rb" and "mc" draw an auxiliary forest at each main history, returning
+            score_delta with auxiliary roots marginalized or sampled, respectively.
         """
         if mode not in ("sample", "map"):
             raise ValueError(f"unknown mode {mode!r}")
-        if probabilities not in (True, False, "rloo", "rloo_entropy"):
+        if probabilities in ("rb", "mc") and (mode != "sample" or _top is not None):
+            raise ValueError("rb and mc require one sampled main trajectory")
+        if probabilities not in (True, False, "rloo", "rloo_entropy", "rb", "mc"):
             raise ValueError(f"unknown probability request {probabilities!r}")
         graphs, parents, levels = {}, {}, {}
         available = None
@@ -171,6 +178,9 @@ class MatchingSampler:
         def total(values):
             return torch.stack(values).sum(0) if values else torch.zeros(cx.num_graphs, device=cx.device)
 
+        if probabilities in ("rb", "mc"):
+            return MatchingSample(matching, levels, None, None, None,
+                                  score_delta=total([lv.score_delta for lv in levels.values()]))
         entropy = None if probabilities == "rloo" else total([lv.entropy for lv in levels.values()])
         if probabilities in ("rloo", "rloo_entropy"):
             term = total([lv.selected_score if lv.selected_score is not None else lv.log_prob for lv in levels.values()])
@@ -203,11 +213,18 @@ class MatchingSampler:
         Internally, the repeated first level supplies scores over the original batch.
         """
         g, device, B = graph, cx.device, cx.num_graphs
+        paired = probabilities in ("rb", "mc")
+        if paired and (mode != "sample" or _shared_copies != 1):
+            raise ValueError("rb and mc require one sampled main trajectory")
         mask = g.node_mask
         cell_graph = cx.graph[g.node_dim]
         count = torch.zeros(B, dtype=torch.long, device=device).index_add_(0, cell_graph, mask.long())
-        link_count = torch.bincount(cx.graph[g.link_dim][g.links], minlength=B)
-        host, host_links = torch.stack([count, link_count]).cpu()  # host synchronisation: sizes
+        use_fallback = not paired and mode == "sample" and self.fallback is not None
+        if use_fallback:
+            link_count = torch.bincount(cx.graph[g.link_dim][g.links], minlength=B)
+            host, host_links = torch.stack([count, link_count]).cpu()
+        else:
+            host = count.cpu()
         N = int(host.sum())
         n_max = int(host.max()) if B > 0 else 0
         parent = torch.full((g.num_nodes,), -1, dtype=torch.long, device=device)
@@ -245,8 +262,20 @@ class MatchingSampler:
         )
         if mode == "sample":
             opt_node = torch.cat([nodes, e0, torch.where(inter, e1, N)])  # N: a dump slot (ground links have one end)
-            choice, rounds = self._sample(opt_node, logw.detach(), opt_target, draw_a.detach(), draw_b.detach(), e0, e1, inter,
-                                          node_graph, host, host + host_links, N, n_max, generator, split)
+            if paired:
+                # Only the main parent pointers reach the availability mask,
+                # the Morse reduction and all later blocks.
+                choice, auxiliary, root, aux_root, rounds = self._paired_draw(
+                    opt_node, logw.detach(), opt_target, node_graph, host, n_max, generator)
+                parent[node_cell] = opt_link[choice]
+                level = ForestLevel(g, parent, node_cell, root, rounds, count)
+                level.score_delta = score_difference(
+                    logw, choice, auxiliary, aux_root if probabilities == "rb" else None,
+                    node_graph, B).to(node_score.dtype)
+                return level
+            fallback = (host + host_links, draw_a.detach(), draw_b.detach(), e0, e1, inter, split) if use_fallback else None
+            choice, rounds = self._sample(opt_node, logw.detach(), opt_target, node_graph, host, n_max,
+                                          generator, fallback)
         else:
             choice, rounds = self._map(draw_a.detach(), draw_b.detach(), e0, e1, N, L, n_max), 0
         root = _follow(opt_target[choice], N, n_max)
@@ -340,9 +369,30 @@ class MatchingSampler:
             b = torch.minimum(b, torch.minimum(a[e0], a[e1s]) + self.gap)
         return a, b
 
-    def _sample(self, opt_node, logw, opt_target, a, b, e0, e1, inter, node_graph, host, host_edges, N: int,
-                n_max: int, generator, split):
-        """Exact sample of every graph's forest: parallel cycle popping, then the chain rule for stragglers.
+    @torch.no_grad()
+    def _paired_draw(self, node, logw, target, node_graph, host, n_max, generator):
+        """Pop both draws in one batch with disjoint nodes and independent random choices.
+
+        Only compact option arrays are doubled. The outside and dump sentinels
+        move from n to 2*n. Neither draw uses the dense chain-rule fallback.
+        """
+        n, options = node_graph.numel(), logw.numel()
+        if options == n:  # isolated vertices only
+            nodes = torch.arange(n, device=node.device)
+            return nodes, nodes, nodes, nodes, 0
+
+        def double_index(index):
+            return torch.cat([torch.where(index == n, 2 * n, index), index + n])
+
+        targets = double_index(target)
+        graph_ids = torch.cat([node_graph, node_graph + host.numel()])
+        both, rounds = self._sample(double_index(node), logw.repeat(2), targets,
+                                    graph_ids, host.repeat(2), n_max, generator)
+        roots = _follow(targets[both], 2 * n, n_max)
+        return (both[:n], both[n:] - options, roots[:n].clamp_max(n), roots[n:] - n, rounds)
+
+    def _sample(self, opt_node, logw, opt_target, node_graph, host, n_max: int, generator, fallback=None):
+        """Parallel cycle popping with an optional chain-rule fallback for stragglers.
 
         A node lies on a cycle iff it is in the image of step^(2^s) for 2^s > n_max and is not a
         root (roots are fixed points; the ground is the extra index N). At each check, popping
@@ -353,6 +403,7 @@ class MatchingSampler:
         popped [Wilson 1996], and the number of parallel rounds is a function of that set.
         """
         device = opt_node.device
+        N = node_graph.numel()
         B, O = host.shape[0], opt_node.shape[0]
         choice = torch.empty(N, dtype=torch.long, device=device)
         sub_nodes, sub_opts = torch.arange(N, device=device), torch.arange(O, device=device)
@@ -381,7 +432,10 @@ class MatchingSampler:
             if rounds >= self.max_rounds:
                 raise RuntimeError(f"cycle popping did not finish in {rounds} rounds; lower `gap`")
             n_max = int(host[busy].max())
-            due = None if self.fallback is None else math.ceil(self.fallback * int(host_edges[busy].max()))
+            due = None
+            if fallback is not None:
+                host_edges, a, b, e0, e1, inter, split = fallback
+                due = math.ceil(self.fallback * int(host_edges[busy].max()))
             if due is not None and rounds >= due and n_max <= self.fallback_max_nodes:
                 nodes_s, options = self._chain_rule(a, b, e0, e1, inter, node_graph, host, busy, N, generator, split)
                 choice[nodes_s] = options
@@ -546,6 +600,7 @@ class ForestLevel:
         rounds:         cycle-popping rounds (0 for MAP).
         num_nodes:      (num_graphs,) nodes per graph.
         log_prob:       (num_graphs,) log P(F_k | higher levels).
+        score_delta:    per-graph score difference for rb or mc, never a log-probability.
         selected_score: sum of selected conditioned scores when RLOO cancels the shared log Z.
         entropy:        (num_graphs,) H(F_k | higher levels).
         expected_roots: (num_graphs,) expected number of roots, i.e. of critical node cells.
@@ -558,7 +613,7 @@ class ForestLevel:
     """
 
     __slots__ = ("graph", "parent", "node_cell", "root", "rounds", "num_nodes", "log_prob", "entropy",
-                 "expected_roots", "root_prob", "link_prob", "log_q_node", "log_q_link", "selected_score")
+                 "expected_roots", "root_prob", "link_prob", "log_q_node", "log_q_link", "selected_score", "score_delta")
 
     def __init__(self, graph, parent, node_cell, root, rounds, num_nodes, log_prob=None, entropy=None,
                  expected_roots=None, root_prob=None, link_prob=None, log_q_node=None, log_q_link=None) -> None:
@@ -570,6 +625,7 @@ class ForestLevel:
         self.num_nodes = num_nodes
         self.log_prob = log_prob
         self.selected_score = None
+        self.score_delta = None
         self.entropy = entropy
         self.expected_roots = expected_roots
         self.root_prob = root_prob
@@ -583,6 +639,10 @@ class ForestLevel:
         device = parent.device
         none = torch.zeros(0, dtype=torch.long, device=device)
         zeros = torch.zeros(count.shape[0], dtype=dtype, device=device)
+        if probabilities in ("rb", "mc"):
+            level = cls(graph, parent, none, none, 0, count)
+            level.score_delta = zeros
+            return level
         if probabilities in ("rloo", "rloo_entropy"):
             level = cls(graph, parent, none, none, 0, count)
             if shared_copies > 1:
@@ -610,6 +670,7 @@ class MatchingSample:
         levels:      {k: ForestLevel}.
         log_prob:    (num_graphs,) log-probability of the matching: the sum of the level
                      conditionals. None if a normalizer was omitted.
+        score_delta: sum of the level score differences for rb or mc.
         rloo_score:  score-function term on the RLOO-only path. If the common top normalizer
                      was omitted it requires leave-one-out advantages over the original rloo_copies.
         entropy:     (num_graphs,) sum of the level entropies, each conditional on the sampled
@@ -621,9 +682,10 @@ class MatchingSample:
                      None without probabilities.
     """
 
-    __slots__ = ("matching", "levels", "log_prob", "entropy", "log_routing", "rloo_score", "rloo_copies")
+    __slots__ = ("matching", "levels", "log_prob", "entropy", "log_routing", "rloo_score", "rloo_copies", "score_delta")
 
-    def __init__(self, matching, levels, log_prob, entropy, log_routing, *, rloo_score=None, rloo_copies=None) -> None:
+    def __init__(self, matching, levels, log_prob, entropy, log_routing, *,
+                 rloo_score=None, rloo_copies=None, score_delta=None) -> None:
         self.matching = matching
         self.levels = levels
         self.log_prob = log_prob
@@ -631,6 +693,7 @@ class MatchingSample:
         self.log_routing = log_routing
         self.rloo_score = rloo_score
         self.rloo_copies = rloo_copies
+        self.score_delta = score_delta
 
     def __repr__(self) -> str:
         rounds = {k: lv.rounds for k, lv in self.levels.items()}

@@ -25,6 +25,7 @@ from .Backbone import Backbone, CellEmbedding, readout
 from .FeaturePooling import FeaturePooling
 from .MatchingSampler import MatchingSample, MatchingSampler, ProbabilityRequest
 from .MuLefschetzComplex import MuLefschetzComplex
+from .OneSample import OneSampleMode
 from .PairingGraph import PairingRule
 from .Reduction import reduce
 from .Scorer import ScoreMode, Scorer
@@ -99,6 +100,8 @@ class EmpoolLayer(nn.Module):
             probabilities = (self.training and self.learn_scores) or self.gate != "none"
         if copies < 1:
             raise ValueError("copies must be at least 1")
+        if probabilities in ("rb", "mc") and (self.gate != "none" or mode != "sample" or copies != 1):
+            raise ValueError("rb and mc require one ungated sampled trajectory")
         if probabilities in ("rloo", "rloo_entropy") and (self.gate != "none" or mode != "sample"):
             raise ValueError("the RLOO score-only path requires ungated sampled forests")
         top = None
@@ -147,6 +150,8 @@ class EmpoolNet(nn.Module):
         head_layers: Linear layers of the head.
         dropout: in the backbone's MLPs and the head.
         max_multiplicity: clamp of (mu, |kappa|) in the incidence embeddings.
+        one_sample: "rb" or "mc" uses one main trajectory and auxiliary forests in
+            training. Use one_sample_loss on the per-graph losses and output samples.
         gate, gap, span, merge, rule, scorer_layers, pool_layers, sampler_dtype, learn_scores,
         sampler_options: EmpoolLayer settings, the same for every pooling layer.
     """
@@ -176,9 +181,15 @@ class EmpoolNet(nn.Module):
         learn_scores: bool = True,
         pooling: bool = True,
         score_mode: ScoreMode = "coupled",
+        one_sample: Optional[OneSampleMode] = None,
         **sampler_options,
     ) -> None:
         super().__init__()
+        if one_sample is not None:
+            if one_sample not in ("rb", "mc") or gate != "none":
+                raise ValueError("one_sample requires 'rb' or 'mc' and gate='none'")
+            sampler_options["fallback"] = None
+        self.one_sample = one_sample
         if jk not in ("cat", "last"):
             raise ValueError(f"unknown jk {jk!r}")
         if readout not in ("sum", "mean"):
@@ -205,9 +216,13 @@ class EmpoolNet(nn.Module):
         self.head = nn.Sequential(*head)
 
     @property
+    def needs_one_sample(self) -> bool:
+        return self.one_sample is not None and any(p.learn_scores for p in self.pools)
+
+    @property
     def needs_rloo(self) -> bool:
         """Learned T1 and T3 forests require a score-function term in training."""
-        return any(p.learn_scores and p.gate in ("none", "value") for p in self.pools)
+        return self.one_sample is None and any(p.learn_scores and p.gate in ("none", "value") for p in self.pools)
 
     def training_copies(self, requested: int) -> int:
         """T2, frozen ungated forests and models without pooling use one training draw.
@@ -232,6 +247,7 @@ class EmpoolNet(nn.Module):
 
         True requests full forest statistics even for a frozen scorer. "rloo" requests only
         the ungated score-function terms; "rloo_entropy" also measures detached entropy.
+        "rb" and "mc" request a single trajectory with auxiliary score differences.
         By default each layer computes the statistics its estimator or gates need.
         """
         if copies < 1:
@@ -247,6 +263,8 @@ class EmpoolNet(nn.Module):
                 h = [t.repeat(copies, 1) for t in h]
         samples, sizes = [], []
         probabilities = require_probabilities or None
+        if probabilities is None and self.training and self.needs_one_sample:
+            probabilities = self.one_sample
         for i, block in enumerate(self.blocks):
             if self.pools:
                 cx, h, sample = self.pools[i](cx, h, mode, probabilities=probabilities, generator=generator,
