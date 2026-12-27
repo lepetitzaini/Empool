@@ -127,6 +127,44 @@ produce different samples. The target law is unchanged. Existing default
 run directories are preserved. Use a fresh output directory for timing
 or training comparisons across versions.
 
+## Feature pooling
+
+To run the integrated model, select all three options explicitly. After
+syncing the desired environment, try
+
+```sh
+uv run --no-sync python scripts/smoke.py --estimator rb --feature-pooling full --message-passing flow
+# With a CUDA environment and a prepared dataset
+uv run --no-sync python scripts/train.py configs/molhiv.yaml estimator=rb feature_pooling=full message_passing=flow device=cuda
+```
+
+In `full` mode, each noncritical cell contributes its feature and a
+relevance-weighted copy to each receiver, both scaled by the routing weight.
+Relevance is an independent sigmoid of the scaled key-query dot product plus
+a learned bias for the source and receiver dimensions. A split cell has a
+separate gate for each receiver. The implementation uses sparse route
+indices and scatter sums. It never constructs an all-pairs attention matrix.
+
+The MLP receives the critical cell's own feature and the projected sums
+for each source dimension. A bias-free residual projection also carries
+the critical feature directly to the output. A critical edge receives
+only its own feature. The key and query width defaults to `relevance_dim=16`.
+Use `--relevance-dim` in the smoke test.
+
+| `feature_pooling` | Operation |
+| --- | --- |
+| `full` | Both sums, dimension-specific projections, MLP and self residual |
+| `critical` | Only the critical feature through the MLP and self residual |
+| `no_relevance` | Additive sums by source dimension, MLP and self residual |
+| `no_separation` | Both sums across source dimensions, sharing the key map, bias and projection across senders for each receiver rank |
+| `sum` | Parameter-free sum of all routed values, including the critical feature once |
+| `legacy` (default) | Previous additive MLP without a self residual, compatible with existing checkpoints |
+
+Use `sum` with `estimator=rb` for the common aggregation benchmark. The
+older `magic` and `value` estimator gates are separate from learned relevance
+and still act on values when selected. Both `sum` and `no_separation` require
+a common input width, as provided by `EmpoolNet`. The sum preserves this width.
+
 ## Implicit flow message passing
 
 Set `message_passing=flow` to use FlowMP after each pooling stage. The

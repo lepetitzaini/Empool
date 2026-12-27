@@ -46,6 +46,7 @@ from torch import Tensor
 
 from .Datasets import Batch, Data, DatasetInfo, load, loader
 from .MatchingSampler import MatchingSample, ProbabilityRequest
+from .FeaturePooling import PoolingMode, check_feature_pooling
 from .FlowMP import MessagePassing, check_message_passing
 from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
 from .PairingGraph import PairingRule, canonical_rule
@@ -59,6 +60,11 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
                    "log_t1_entropy"}
     if settings.get("block_layout", "auto") == "auto":
         operational.add("block_layout")  # preserve run IDs of existing configs
+    # Missing fields in older checkpoints imply legacy pooling.
+    if settings.get("feature_pooling", "legacy") == "legacy":
+        operational.add("feature_pooling")
+    if settings.get("feature_pooling") not in ("full", "no_separation"):
+        operational.add("relevance_dim")
     # Preserve existing run IDs, but distinguish explicit scheduling experiments.
     for key, default in (("first_check", 4), ("compact_threshold", 0.5), ("message_passing", "cellular")):
         if settings.get(key, default) == default:
@@ -139,10 +145,13 @@ class Config:
     first_check: int = 4                   # pure cycle popping only
     compact_threshold: float = 0.5         # maximum active node fraction for compaction
     message_passing: MessagePassing = "cellular"  # cellular | flow | flow_unit
+    feature_pooling: PoolingMode = "legacy"
+    relevance_dim: int = 16
 
     def __post_init__(self) -> None:
         self.rule = canonical_rule(self.rule)
         check_message_passing(self.message_passing, self.rule, self.pools, self.block_layers)
+        check_feature_pooling(self.feature_pooling, self.relevance_dim)
         if self.first_check < 1 or not 0 <= self.compact_threshold <= 1:
             raise ValueError("require first_check >= 1 and compact_threshold in [0, 1]")
         if self.estimator in ("rb", "mc"):
@@ -199,6 +208,7 @@ def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
         pools=cfg.pools, block_layers=cfg.block_layers, jk=cfg.jk, readout=cfg.readout, head_layers=cfg.head_layers,
         dropout=cfg.dropout, max_multiplicity=cfg.max_multiplicity, gate=cfg.estimator if cfg.estimator in ("magic", "value") else "none",
         message_passing=cfg.message_passing,
+        feature_pooling=cfg.feature_pooling, relevance_dim=cfg.relevance_dim,
         one_sample=cfg.estimator if cfg.estimator in ("rb", "mc") else None,
         gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
         pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,

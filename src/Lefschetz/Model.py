@@ -23,7 +23,7 @@ from torch import Tensor, nn
 
 from .Backbone import Backbone, CellEmbedding, readout
 from .FlowMP import FlowBackbone, FlowState, MessagePassing, check_message_passing
-from .FeaturePooling import FeaturePooling
+from .FeaturePooling import FeaturePooling, PoolingMode, check_feature_pooling
 from .MatchingSampler import MatchingSample, MatchingSampler, ProbabilityRequest
 from .MuLefschetzComplex import MuLefschetzComplex
 from .OneSample import OneSampleMode
@@ -48,6 +48,7 @@ class EmpoolLayer(nn.Module):
         gate: "none" (T1: REINFORCE with rloo_loss), "magic" (T2) or "value" (T3); notes, Section 2.6.
         gap, span, merge, rule: Scorer and MatchingSampler settings (the same gap for both).
         scorer_layers, pool_layers: Linear layers per MLP of the scorer and of phi_k.
+        feature_pooling, relevance_dim: aggregation mode and query/key width.
         sampler_dtype: precision of the sampler's linear algebra.
         learn_scores: False freezes the scorer at its initialisation, the forest distribution with
             equal root scores and merge rate `merge` (ablation: Morse pooling without learned scores).
@@ -68,11 +69,14 @@ class EmpoolLayer(nn.Module):
         sampler_dtype: torch.dtype = torch.float64,
         learn_scores: bool = True,
         score_mode: ScoreMode = "coupled",
+        feature_pooling: PoolingMode = "legacy",
+        relevance_dim: int = 16,
         **sampler_options,
     ) -> None:
         super().__init__()
         self.scorer = Scorer(dim, channels, layers=scorer_layers, gap=gap, merge=merge, score_mode=score_mode)
-        self.pool = FeaturePooling(dim, channels, layers=pool_layers, gate=gate)
+        self.pool = FeaturePooling(dim, channels, layers=pool_layers, gate=gate,
+                                   feature_pooling=feature_pooling, relevance_dim=relevance_dim)
         self.sampler = MatchingSampler(gap=gap, span=span, rule=rule, dtype=sampler_dtype, **sampler_options)
         self.learn_scores = bool(learn_scores)
         if not self.learn_scores:
@@ -156,7 +160,7 @@ class EmpoolNet(nn.Module):
         one_sample: "rb" or "mc" uses one main trajectory and auxiliary forests in
             training. Use one_sample_loss on the per-graph losses and output samples.
         gate, gap, span, merge, rule, scorer_layers, pool_layers, sampler_dtype, learn_scores,
-        sampler_options: EmpoolLayer settings, the same for every pooling layer.
+        feature_pooling, relevance_dim, sampler_options: EmpoolLayer settings, the same for every pooling layer.
     """
 
     def __init__(
@@ -186,6 +190,8 @@ class EmpoolNet(nn.Module):
         score_mode: ScoreMode = "coupled",
         one_sample: Optional[OneSampleMode] = None,
         message_passing: MessagePassing = "cellular",
+        feature_pooling: PoolingMode = "legacy",
+        relevance_dim: int = 16,
         **sampler_options,
     ) -> None:
         super().__init__()
@@ -196,6 +202,7 @@ class EmpoolNet(nn.Module):
         self.one_sample = one_sample
         check_message_passing(message_passing, rule, pools, block_layers)
         self.message_passing = message_passing
+        check_feature_pooling(feature_pooling, relevance_dim)
         if jk not in ("cat", "last"):
             raise ValueError(f"unknown jk {jk!r}")
         if readout not in ("sum", "mean"):
@@ -207,7 +214,8 @@ class EmpoolNet(nn.Module):
         self.encoder = Backbone(dim, channels, encoder_layers, max_multiplicity, dropout)
         self.pools = nn.ModuleList([
             EmpoolLayer(dim, channels, gate, gap, span, merge, rule, scorer_layers, pool_layers,
-                        sampler_dtype, learn_scores, score_mode, **sampler_options)
+                        sampler_dtype, learn_scores, score_mode, feature_pooling=feature_pooling,
+                        relevance_dim=relevance_dim, **sampler_options)
             for _ in range(pools if pooling else 0)
         ])
         self.blocks = nn.ModuleList([

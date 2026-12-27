@@ -1,16 +1,24 @@
-"""Feature pooling along a Morse reduction (notes, Section 2.5)."""
+"""Sparse hard routing and feature aggregation along a Morse reduction."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, Union
+from typing import Literal, Union, get_args
 
 import torch
 from torch import Tensor, nn
 
 from .Reduction import Reduction
 
+PoolingMode = Literal["legacy", "full", "critical", "no_relevance", "no_separation", "sum"]
 Gate = Literal["none", "magic", "value"]
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
+
+
+def check_feature_pooling(mode: PoolingMode, relevance_dim: int) -> None:
+    if mode not in get_args(PoolingMode):
+        raise ValueError(f"unknown feature_pooling {mode!r}")
+    if type(relevance_dim) is not int or relevance_dim < 1:
+        raise ValueError("relevance_dim must be a positive integer")
 
 
 def sources(d: int) -> dict[int, tuple[int, ...]]:
@@ -24,26 +32,17 @@ def sources(d: int) -> dict[int, tuple[int, ...]]:
 
 
 class FeaturePooling(nn.Module):
-    """Features of the critical cells after one Morse reduction (notes, Section 2.5).
+    """Pool onto each critical cell c of dimension k.
 
-    For each critical k-cell c:
+    In full mode, each old j-cell x routed to c contributes the concatenation
+    [h_x, g(x,c) h_x] times its routing weight. The sigmoid gate uses the
+    scaled dot product of a key for x and a query for c, plus a (j,k) bias.
+    The critical cell contributes separately via W_self h_c and the first
+    input of phi_k. Bias-free chi maps act after summation by source rank.
 
-        h'_c = phi_k( eta_c h_c  ||  chi_{j->k}( sum of w(x -> c) eta_x h_x  over old j-cells x != c ) for j in S_k )
-
-    - w: the routing of the Reduction. Tree members go to their root with weight 1 (`target`);
-      o-tree cells are split evenly over the level-1 roots of their vertices (`split`).
-      Without value gates, every old cell sends total weight exactly 1.
-    - S_k = sources(d)[k]. The other blocks of the concatenation are identically zero, so they
-      are left out.
-    - chi_{j->k}: bias-free linear maps, so they are applied after the sum (by linearity), to
-      the new cells only.
-    - phi_k: MLP; the aggregation is a sum (Deep Sets).
-
-    Gates eta, from log q = MatchingSample.log_routing (notes, Sections 2.5 and 2.6):
-    - "none":  eta = 1. Train the scores with REINFORCE (T1).
-    - "magic": eta = exp(log q - stopgrad(log q)). It is 1 in the forward pass, with gradient
-      d log q (T2). Do not combine with REINFORCE.
-    - "value": eta = q (T3). Training differentiates these gates and applies RLOO to learned forests.
+    The estimator gates eta ("magic" and "value") are separate from relevance.
+    If enabled, they multiply the values and the self feature. Keys and queries
+    always use the original features.
 
     Args:
         dim: top dimension d of the complexes.
@@ -52,6 +51,12 @@ class FeaturePooling(nn.Module):
         hidden: hidden width of each phi_k (default: its output width).
         layers: Linear layers per phi_k (>= 1).
         gate: "none", "magic" or "value".
+        feature_pooling: "legacy" keeps the previous additive MLP and checkpoints.
+            "full" implements both sums. "critical" keeps only the self branches.
+            "no_relevance" keeps the additive sum and residual. "no_separation"
+            shares sender parameters and sums across ranks before projection.
+            "sum" directly sums all routed values, including the critical cell.
+        relevance_dim: common key and query width for the two gated modes.
         norm: None, "layer" or "batch" after each hidden Linear of phi_k. In training,
             BatchNorm needs at least two critical cells of each dimension per batch.
         act: activation class for phi_k.
@@ -67,6 +72,9 @@ class FeaturePooling(nn.Module):
         gate: Gate = "none",
         norm: Literal["layer", "batch"] | None = None,
         act: type[nn.Module] = nn.ReLU,
+        *,
+        feature_pooling: PoolingMode = "legacy",
+        relevance_dim: int = 16,
     ) -> None:
         super().__init__()
         if gate not in ("none", "magic", "value"):
@@ -78,19 +86,57 @@ class FeaturePooling(nn.Module):
         self.in_channels = _per_dim(in_channels, dim, "in_channels")
         self.out_channels = _per_dim(out_channels, dim, "out_channels") if out_channels is not None else self.in_channels
         hidden = _per_dim(hidden, dim, "hidden") if hidden is not None else self.out_channels
+        check_feature_pooling(feature_pooling, relevance_dim)
+        self.feature_pooling = feature_pooling
+        self.relevance = feature_pooling in ("full", "no_separation")
+        self.shared = feature_pooling in ("no_separation", "sum")
+        if self.shared and len(set(self.in_channels)) != 1:
+            raise ValueError(f"{feature_pooling} requires equal input widths across dimensions")
+        if feature_pooling == "sum" and self.in_channels != self.out_channels:
+            raise ValueError("sum requires matching input and output widths")
+
         self.sources = sources(dim)
         self.senders = sorted({j for js in self.sources.values() for j in js})
+        if feature_pooling == "sum":
+            return  # No projections, residuals or MLPs.
+        if feature_pooling == "critical":
+            self.sources = {k: () for k in self.sources}
+            self.senders = []
+        elif self.shared:
+            # Index zero denotes the single shared channel for all senders.
+            self.sources = {k: (0,) if js else () for k, js in self.sources.items()}
+
+        factor = 2 if self.relevance else 1
         self.chi = nn.ModuleDict({
-            _key(j, k): nn.Linear(self.in_channels[j], self.in_channels[k], bias=False)
+            _key(j, k): nn.Linear(factor * self.in_channels[j], self.in_channels[k], bias=False)
             for k, js in self.sources.items() for j in js
         })
         self.phi = nn.ModuleList([
             _mlp((1 + len(self.sources[k])) * self.in_channels[k], hidden[k], self.out_channels[k], layers, act, norm)
             for k in range(dim + 1)
         ])
+        if feature_pooling != "legacy":
+            self.self_proj = nn.ModuleList([
+                nn.Linear(a, b, bias=False) for a, b in zip(self.in_channels, self.out_channels)
+            ])
+        if self.relevance:
+            self.scale = relevance_dim ** -0.5
+            self.key = nn.ModuleDict({
+                str(j): nn.Linear(self.in_channels[j], relevance_dim, bias=False)
+                for j in self.senders if not self.shared or j == 0
+            })
+            self.query = nn.ModuleDict({
+                str(k): nn.Linear(self.in_channels[k], relevance_dim, bias=False)
+                for k, js in self.sources.items() if js
+            })
+            self.beta = nn.ParameterDict({
+                _key(j, k): nn.Parameter(torch.zeros(()))
+                for k, js in self.sources.items() for j in js
+            })
 
     def extra_repr(self) -> str:
-        return (f"dim={self.dim}, gate={self.gate!r}, in_channels={self.in_channels}, "
+        return (f"dim={self.dim}, feature_pooling={self.feature_pooling!r}, gate={self.gate!r}, "
+                f"in_channels={self.in_channels}, "
                 f"out_channels={self.out_channels}, sources={self.sources}")
 
     def forward(self, reduction: Reduction, features: Features,
@@ -110,30 +156,74 @@ class FeaturePooling(nn.Module):
         else:
             eta = {j: self._gate(log_routing[j]).to(features[j].dtype) for j in range(d + 1)}
 
-        # sum the routed features of each source dimension over all new cells at once (global ids, one dump row)
-        offset, dump = reduction.offset, reduction.dump
-        pooled = {}
-        for j in self.senders:
-            h = features[j]
-            sent = h if eta is None else h * eta[j].unsqueeze(1)
-            buf = h.new_zeros(dump + 1, h.shape[1]).index_add(0, reduction.target[j], sent)
-            src, dst, w = reduction.split[j]
-            if src.numel():
-                w = w.to(h.dtype) if eta is None else w.to(h.dtype) * eta[j][src]
-                buf = buf.index_add(0, dst, h[src] * w.unsqueeze(1))
-            pooled[j] = buf
+        # Gather in compact cell order. Only the values receive estimator gates.
+        values = [features[j] if eta is None else features[j] * eta[j][:, None] for j in range(d + 1)]
+        ids = [_old_ids(reduction.new_id[k], n) for k, n in enumerate(new.num_cells)]
+        own = [v.index_select(0, i) for v, i in zip(values, ids)]
+        query = None
+        if self.relevance and self.senders:
+            raw = own if eta is None else [features[k].index_select(0, i) for k, i in enumerate(ids)]
+            query = self._queries(raw)
+        pooled = self._aggregate(reduction, features, values, query)
 
         out = {}
-        for k in range(d + 1):
-            n = new.num_cells[k]
+        for k, n in enumerate(new.num_cells):
+            rows = slice(reduction.offset[k], reduction.offset[k + 1])
+            if self.feature_pooling == "sum":
+                out[k] = own[k] + pooled[0][rows] if pooled else own[k]
+                continue
             if n == 0:
                 out[k] = features[k].new_zeros(0, self.out_channels[k])
                 continue
-            crit = _old_ids(reduction.new_id[k], n)
-            own = features[k][crit] if eta is None else features[k][crit] * eta[k][crit].unsqueeze(1)
-            parts = [own] + [self.chi[_key(j, k)](pooled[j][offset[k]:offset[k] + n]) for j in self.sources[k]]
+            parts = [own[k]] + [self.chi[_key(j, k)](pooled[j][rows]) for j in self.sources[k]]
             out[k] = self.phi[k](torch.cat(parts, dim=1))
+            if self.feature_pooling != "legacy":
+                out[k] = out[k] + self.self_proj[k](own[k])
         return out
+
+    def _queries(self, raw: list[Tensor]) -> Tensor:
+        """One query per receiver, padded to match the reduction's global IDs."""
+        rows = [self.query["0"](raw[0])]
+        for k in range(1, self.dim + 1):
+            # Critical edges have no incoming routes. Their rows only preserve offsets.
+            rows.append(self.query[str(k)](raw[k]) if self.sources[k]
+                        else rows[0].new_zeros(raw[k].shape[0], rows[0].shape[1]))
+        rows.append(rows[0].new_zeros(1, rows[0].shape[1]))  # dump
+        return torch.cat(rows)
+
+    def _aggregate(self, reduction: Reduction, features: Features, values: list[Tensor],
+                   query: Tensor | None) -> dict[int, Tensor]:
+        """Scatter into one buffer per source group without compacting the direct routes."""
+        pooled = {}
+        counts = reduction.complex.num_cells
+        for j in self.senders:
+            group = 0 if self.shared else j
+            sent = values[j]
+            dst = reduction.target[j]
+            src, split_dst, weight = reduction.split[j]
+            if query is not None:
+                key = self.key[str(group)](features[j])
+                bias = torch.cat([
+                    self.beta[_key(group, k)].expand(n) if group in self.sources[k] else key.new_zeros(n)
+                    for k, n in enumerate(counts)
+                ] + [key.new_zeros(1)])
+                sent = self._with_relevance(sent, key, query, bias, dst)
+            if group not in pooled:
+                pooled[group] = sent.new_zeros(reduction.dump + 1, sent.shape[1])
+            buf = pooled[group]
+            buf.index_add_(0, dst, sent)
+            if src.numel():
+                # Split cells have a distinct gate for each actual recipient.
+                part = values[j].index_select(0, src)
+                if query is not None:
+                    part = self._with_relevance(part, key.index_select(0, src), query, bias, split_dst)
+                buf.index_add_(0, split_dst, part * weight.to(part.dtype)[:, None])
+        return pooled
+
+    def _with_relevance(self, values: Tensor, key: Tensor, query: Tensor, bias: Tensor, dst: Tensor) -> Tensor:
+        dot = (key * query.index_select(0, dst)).sum(dim=1)
+        gate = torch.sigmoid(dot * self.scale + bias.index_select(0, dst))
+        return torch.cat([values, values * gate.to(values.dtype)[:, None]], dim=1)
 
     def _gate(self, log_q: Tensor) -> Tensor:
         if self.gate == "magic":
