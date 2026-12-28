@@ -17,6 +17,32 @@ Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
 ScoreMode = Literal["coupled", "independent"]
 
 
+def check_margin(min_margin: float | None, gap: float | None, merge: float, score_mode: str) -> None:
+    if min_margin is None:
+        return
+    if score_mode != "coupled":
+        raise ValueError("min_margin requires score_mode='coupled'")
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (min_margin, merge, gap)):
+        raise ValueError("min_margin, merge and gap must be finite numbers for two-sided scoring")
+    if not min_margin < merge < gap:
+        raise ValueError("require min_margin < merge < gap for two-sided scoring")
+
+
+def _bounded_margin(r: Tensor, lower: float, upper: float) -> Tensor:
+    """lower + softplus(r - lower) - softplus(r - upper), stable in both tails."""
+    # Reflect the upper half about the midpoint to avoid subtracting two
+    # large, nearly equal values and losing the upper limit or its gradient.
+    left = r <= (lower + upper) * 0.5
+    z = torch.where(left, r - lower, upper - r)
+    offset = F.softplus(z) - F.softplus(z - (upper - lower))
+    return torch.where(left, lower + offset, upper - offset)
+
+
+def _bounded_bias(merge: float, lower: float, upper: float) -> float:
+    """Invert the two-softplus margin at merge without exponentiating a positive distance."""
+    return merge + math.log(-math.expm1(lower - merge)) - math.log(-math.expm1(merge - upper))
+
+
 class _SymmetricForm(nn.Module):
     """One coefficient per unordered channel pair of a symmetric matrix."""
 
@@ -40,7 +66,8 @@ class Scorer(nn.Module):
 
         a_j(x)     = w_j^T h_x
         b_j(sigma) = min(a_j(x), a_j(y)) + rho_j(sigma)
-        rho_j      = gap - softplus(gap - r_j)                  (smoothly below gap)
+        rho_j      = gap - softplus(gap - r_j)                  (default)
+                   = l + softplus(r_j - l) - softplus(r_j - gap)  (when l = min_margin is set)
         r_j(sigma) = MLP_j( h_sigma || h_x + h_y || (P_j h_x) * (P_j h_y) )
 
     Here x and y are the ends of the link sigma in Gamma_j. For a ground link, h_y is a learned
@@ -72,6 +99,9 @@ class Scorer(nn.Module):
         gap: the cap on rho; None for no cap (then rho = r, and the sampler's own gap must keep
             M well-conditioned).
         merge: initial rho, below gap.
+        min_margin: optional lower bound on rho relative to the smaller endpoint root.
+            Requires coupled scores and min_margin < merge < gap. EmpoolLayer also
+            preserves this margin when the sampler floors root scores.
         norm: None or "layer", after each hidden Linear of the MLPs.
         act: activation class.
         score_mode: "independent" uses affine root scores and symmetric bilinear endpoint
@@ -95,12 +125,16 @@ class Scorer(nn.Module):
         norm: Literal["layer"] | None = None,
         act: type[nn.Module] = nn.ReLU,
         score_mode: ScoreMode = "coupled",
+        *,
+        min_margin: float | None = None,
     ) -> None:
         super().__init__()
         if dim < 1:
             raise ValueError("there are no levels below dimension 1")
         if layers < 1:
             raise ValueError("the MLPs need at least one layer")
+        check_margin(min_margin, gap, merge, score_mode)
+        self.min_margin = min_margin
         if gap is not None and merge >= gap:
             raise ValueError(f"merge = {merge} must be below gap = {gap}")
         if score_mode not in ("coupled", "independent"):
@@ -114,7 +148,10 @@ class Scorer(nn.Module):
         self.proj = nn.ModuleList()
         self.link = nn.ModuleList()
         self.ground = nn.ParameterDict()
-        bias = merge if gap is None else gap - _softplus_inverse(gap - merge)
+        if min_margin is not None:
+            bias = _bounded_bias(merge, min_margin, gap)
+        else:
+            bias = merge if gap is None else gap - _softplus_inverse(gap - merge)
         for k in range(1, dim + 1):
             cn, cl = self.channels[_node_dim(k)], self.channels[_link_dim(k)]
             width = rank or cn
@@ -134,7 +171,8 @@ class Scorer(nn.Module):
             self.link.append(mlp)
 
     def extra_repr(self) -> str:
-        return f"dim={self.dim}, channels={self.channels}, gap={self.gap}, merge={self.merge}, score_mode={self.score_mode!r}"
+        return (f"dim={self.dim}, channels={self.channels}, gap={self.gap}, merge={self.merge}, "
+                f"score_mode={self.score_mode!r}, min_margin={self.min_margin}")
 
     def bind(self, features: Features) -> Callable[[int, PairingGraph], tuple[Tensor, Tensor]]:
         """The callable MatchingSampler expects: (k, graph) -> (a over node cells, b over graph.links)."""
@@ -166,7 +204,10 @@ class Scorer(nn.Module):
             py = torch.where(g, self.proj[i](o), py)
             ay = torch.where(ground, ax, ay)
         r = self.link[i](torch.cat([S[graph.links], H[x] + hy, px * py], dim=1)).squeeze(1)
-        rho = r if self.gap is None else self.gap - F.softplus(self.gap - r)
+        if self.min_margin is not None:
+            rho = _bounded_margin(r, self.min_margin, self.gap)
+        else:
+            rho = r if self.gap is None else self.gap - F.softplus(self.gap - r)
         return a, torch.minimum(ax, ay) + rho
 
 

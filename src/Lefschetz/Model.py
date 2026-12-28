@@ -46,7 +46,7 @@ class EmpoolLayer(nn.Module):
     Args:
         dim, channels: top dimension and feature width.
         gate: "none" (T1: REINFORCE with rloo_loss), "magic" (T2) or "value" (T3); notes, Section 2.6.
-        gap, span, merge, rule: Scorer and MatchingSampler settings (the same gap for both).
+        gap, min_margin, span, merge, rule: Scorer and MatchingSampler settings (the same gap for both).
         scorer_layers, pool_layers: Linear layers per MLP of the scorer and of phi_k.
         feature_pooling, relevance_dim: aggregation mode and query/key width.
         sampler_dtype: precision of the sampler's linear algebra.
@@ -71,13 +71,16 @@ class EmpoolLayer(nn.Module):
         score_mode: ScoreMode = "coupled",
         feature_pooling: PoolingMode = "legacy",
         relevance_dim: int = 16,
+        min_margin: Optional[float] = None,
         **sampler_options,
     ) -> None:
         super().__init__()
-        self.scorer = Scorer(dim, channels, layers=scorer_layers, gap=gap, merge=merge, score_mode=score_mode)
+        self.scorer = Scorer(dim, channels, layers=scorer_layers, gap=gap, merge=merge,
+                             score_mode=score_mode, min_margin=min_margin)
         self.pool = FeaturePooling(dim, channels, layers=pool_layers, gate=gate,
                                    feature_pooling=feature_pooling, relevance_dim=relevance_dim)
-        self.sampler = MatchingSampler(gap=gap, span=span, rule=rule, dtype=sampler_dtype, **sampler_options)
+        self.sampler = MatchingSampler(gap=gap, span=span, rule=rule, dtype=sampler_dtype,
+                                       preserve_margin=min_margin is not None, **sampler_options)
         self.learn_scores = bool(learn_scores)
         if not self.learn_scores:
             self.scorer.requires_grad_(False)
@@ -159,7 +162,7 @@ class EmpoolNet(nn.Module):
             Both flow modes assume original regular CW inputs and mu-matchings.
         one_sample: "rb" or "mc" uses one main trajectory and auxiliary forests in
             training. Use one_sample_loss on the per-graph losses and output samples.
-        gate, gap, span, merge, rule, scorer_layers, pool_layers, sampler_dtype, learn_scores,
+        gate, gap, min_margin, span, merge, rule, scorer_layers, pool_layers, sampler_dtype, learn_scores,
         feature_pooling, relevance_dim, sampler_options: EmpoolLayer settings, the same for every pooling layer.
     """
 
@@ -192,6 +195,7 @@ class EmpoolNet(nn.Module):
         message_passing: MessagePassing = "cellular",
         feature_pooling: PoolingMode = "legacy",
         relevance_dim: int = 16,
+        min_margin: Optional[float] = None,
         **sampler_options,
     ) -> None:
         super().__init__()
@@ -215,7 +219,7 @@ class EmpoolNet(nn.Module):
         self.pools = nn.ModuleList([
             EmpoolLayer(dim, channels, gate, gap, span, merge, rule, scorer_layers, pool_layers,
                         sampler_dtype, learn_scores, score_mode, feature_pooling=feature_pooling,
-                        relevance_dim=relevance_dim, **sampler_options)
+                        relevance_dim=relevance_dim, min_margin=min_margin, **sampler_options)
             for _ in range(pools if pooling else 0)
         ])
         self.blocks = nn.ModuleList([

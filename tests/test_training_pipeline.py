@@ -58,12 +58,16 @@ def test_dataset_cache_splits_duplicate_ids_and_subdivision(mantra_root):
 @pytest.mark.parametrize("settings", [
     {"estimator": "rloo"}, {"estimator": "magic", "copies": 1}, {"pools": 0}, {"learn_scores": False},
     {"score_mode": "independent"},
-], ids=["rloo", "magic", "encoder-only", "frozen", "independent"])
+    {"estimator": "rb", "min_margin": -2., "pools": 2, "feature_pooling": "full", "message_passing": "flow"},
+], ids=["rloo", "magic", "encoder-only", "frozen", "independent", "bounded-rb"])
 def test_optimizer_step_updates_registered_parameters(training_case, settings):
     cfg, data = training_case
     cfg = cfg.replace(**settings)
     torch.manual_seed(720)
     model = build_model(cfg, data.info)
+    if cfg.min_margin is not None:
+        assert len(model.pools) == 2
+        assert all(p.scorer.min_margin == cfg.min_margin and p.sampler.preserve_margin for p in model.pools)
     batch = data.store.batch([0, 5, 2])
     opt = torch.optim.Adam(model.parameters(), lr=0.01)
     guard = TrainabilityCheck(model, opt, steps=2)

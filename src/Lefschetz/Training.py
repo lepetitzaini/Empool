@@ -52,6 +52,7 @@ from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_para
 from .PairingGraph import PairingRule, canonical_rule
 from .OneSample import one_sample_loss
 from .RLOO import rloo_loss
+from .Scorer import check_margin
 
 
 def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -62,7 +63,7 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     for key, default in (("lifting", "auto"), ("split_protocol", "auto"), ("fold", 0),
                          ("num_folds", 10), ("eval_seed", None), ("min_class", 50), ("version", "latest"),
                          ("balanced", False), ("balance_seed", 42), ("target_count", None), ("n_moves", 30),
-                         ("max_vertices", None)):
+                         ("max_vertices", None), ("min_margin", None)):
         if settings.get(key, default) == default:
             operational.add(key)
     if settings.get("block_layout", "auto") == "auto":
@@ -120,6 +121,7 @@ class Config:
     scorer_layers: int = 2
     pool_layers: int = 2
     gap: Optional[float] = 4.0
+    min_margin: Optional[float] = dataclasses.field(default=None, kw_only=True)
     span: Optional[float] = 30.0
     merge: float = 0.0
     rule: PairingRule = "mu"                # mu | kappa
@@ -183,6 +185,7 @@ class Config:
             raise ValueError(f"unknown eval_mode {self.eval_mode!r}")
         if self.eval_copies < 1:
             raise ValueError("eval_copies must be positive")
+        check_margin(self.min_margin, self.gap, self.merge, self.score_mode)
         if self.score_mode not in ("coupled", "independent"):
             raise ValueError(f"unknown score_mode {self.score_mode!r}")
 
@@ -237,7 +240,8 @@ def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
         message_passing=cfg.message_passing,
         feature_pooling=cfg.feature_pooling, relevance_dim=cfg.relevance_dim,
         one_sample=cfg.estimator if cfg.estimator in ("rb", "mc") else None,
-        gap=cfg.gap, span=cfg.span, merge=cfg.merge, rule=cfg.rule, scorer_layers=cfg.scorer_layers,
+        gap=cfg.gap, min_margin=cfg.min_margin, span=cfg.span, merge=cfg.merge,
+        rule=cfg.rule, scorer_layers=cfg.scorer_layers,
         pool_layers=cfg.pool_layers, sampler_dtype=getattr(torch, cfg.sampler_dtype), learn_scores=cfg.learn_scores,
         pooling=cfg.pooling, score_mode=cfg.score_mode, block_layout=cfg.block_layout,
         first_check=cfg.first_check, compact_threshold=cfg.compact_threshold,

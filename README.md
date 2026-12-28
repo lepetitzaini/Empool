@@ -66,6 +66,38 @@ data and sync the environment once on a compatible machine with shared
 storage. Run jobs from the same checkout with `uv run --no-sync` and the
 prepared cache. Recreate the environment on a new machine from `uv.lock`.
 
+### Two-sided coupled scorer
+
+Set `min_margin` to bound the learned link residual from below. The upper
+bound remains `gap`. For raw MLP output `r`, lower bound `l` and upper
+bound `u`, both primal and dual levels use
+
+```text
+rho = l + softplus(r - l) - softplus(r - u)
+b   = min(a_x, a_y) + rho
+```
+
+The bound is relative to the smaller root score. A ground link uses its
+single root score. When `span` raises that reference, the sampler raises
+the link score by the same amount. The margin alone does not guarantee a
+minimum link selection probability. Gradients can still vanish in the tails.
+
+The output bias is calibrated so the initial residual equals `merge`.
+Two-sided scoring requires `score_mode=coupled` and finite
+`min_margin < merge < gap`. Omit `min_margin` to retain the original scoring,
+conditioning and run IDs. Use a fresh run directory for each changed bound.
+
+With ZINC-12k already prepared, a short check of the asymmetric setting is
+
+```sh
+uv run --no-sync python scripts/gpu_check.py configs/zinc.yaml \
+  estimator=rb message_passing=flow feature_pooling=full channels=60 \
+  min_margin=-2 gap=4 steps=3
+```
+
+Use the same settings with `scripts/train.py` and omit `steps` for training.
+Add `device=cpu` for a CPU check.
+
 ## Dataset protocols
 
 Training, preparation and the GPU check resolve the same `DatasetSpec`.
