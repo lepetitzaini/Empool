@@ -1,0 +1,132 @@
+"""Atomic cache publication and portable, representation-independent split manifests."""
+import hashlib
+import json
+import os
+import tempfile
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import torch
+from filelock import FileLock
+
+from .splits import partition, validate_splits
+from .storage import ComplexStore, Data, DatasetInfo
+
+CONVERTER_VERSION = 1
+
+
+@contextmanager
+def atomic_path(path: Path):
+    """Write beside the destination so replace is atomic, including on shared storage."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _digest(options: dict) -> str:
+    return hashlib.sha256(json.dumps(options, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def _store_path(root, spec) -> Path:
+    """Keep v1 filenames for unchanged data. Split-dependent test variants need their own store."""
+    if spec.lifting == "ring":
+        tag = f"max_ring={spec.max_ring}"
+    elif spec.lifting == "simplicial" and spec.split_protocol == "stratified":
+        fields = ("features", "min_class", "split_seed", "subdivide_test", "task", "version")
+        tag = "-".join(f"{k}={getattr(spec, k)}" for k in fields)
+    elif spec.lifting == "graph":
+        tag = "lifting=graph"
+    else:
+        tag = _digest(asdict(spec))
+    return Path(root, "processed", f"{spec.name}-{tag}-v{CONVERTER_VERSION}.pt")
+
+
+def _store_spec(root, spec):
+    # Respect existing v1 files, including nonzero seeds. Only test subdivisions
+    # change store contents, so new plain MANTRA runs share a seed-zero store.
+    if (spec.name.startswith("mantra-") and not spec.subdivide_test
+            and (spec.split_protocol != "stratified" or not _store_path(root, spec).is_file())):
+        return replace(spec, split_protocol="stratified", split_seed=0, fold=0, num_folds=10)
+    return spec
+
+
+def cache_path(root, spec) -> Path:
+    return _store_path(root, _store_spec(root, spec))
+
+
+def manifest_path(root, spec) -> Path:
+    return Path(root, "splits", f"{spec.name}-{_digest(spec.split_options())}-v1.json")
+
+
+def _manifest(root, spec, data: Data):
+    # test_sd is a derived view in the same order as test, never an independent partition.
+    if data.info.name != spec.name or data.store.dim != data.info.dim or len(data.store.y) != len(data.store):
+        raise ValueError("unexpected dataset in processed cache")
+    expected = {"train", "val", "test"}
+    if spec.subdivide_test:
+        expected.add("test_sd")
+    if set(data.splits) != expected:
+        raise ValueError("unexpected splits in processed cache")
+    splits = {key: data.splits[key] for key in ("train", "val", "test")}
+    size = len(data.store) - (len(splits["test"]) if spec.subdivide_test else 0)
+    validate_splits(splits, size)
+    y = data.store.y
+    if spec.split_protocol == "predefined" and spec.subdivide_test:
+        supplied = partition(spec, y[:size], root)
+        if any(not torch.equal(splits[k], supplied[k]) for k in splits):
+            raise ValueError("predefined partition disagrees with cached subdivision")
+    if spec.subdivide_test:
+        sd = data.splits["test_sd"]
+        if not torch.equal(sd, torch.arange(size, len(data.store))) or not torch.equal(y[sd], y[splits["test"]]):
+            raise ValueError("test_sd must match test order and labels")
+    # Bind the ordered targets to the indices. A changed source must never silently overwrite a split.
+    record = {"schema": 1, "dataset": spec.split_options(), "size": size,
+              "targets_sha256": hashlib.sha256(y[:size].contiguous().numpy().tobytes()).hexdigest(),
+              "splits": {key: ids.tolist() for key, ids in splits.items()}}
+    path = manifest_path(root, spec)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock"):
+            if not path.exists():
+                with atomic_path(path) as tmp:
+                    tmp.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+                return
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if saved != record:
+        raise ValueError(f"split manifest disagrees with the dataset or partition: {path}")
+
+
+def _read(path):
+    saved = torch.load(path, map_location="cpu", weights_only=False)  # trusted local caches
+    return Data(ComplexStore.from_state(saved["store"]), saved["splits"], DatasetInfo(**saved["info"]))
+
+
+def load_cached(spec, adapter, root, workers, verify, force):
+    base = _store_spec(root, spec)
+    path = _store_path(root, base)
+    if path.is_file() and not force:
+        data = _read(path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A source can be shared by multiple variants (e.g. ZINC full and subset).
+        with FileLock(str(path.parent / f".{adapter.source}.lock")):
+            if path.is_file() and not force:
+                data = _read(path)
+            else:
+                data = adapter.convert(base, root, workers, verify)
+                _manifest(root, base, data)
+                with atomic_path(path) as tmp:
+                    torch.save({"store": data.store.state(), "splits": data.splits, "info": asdict(data.info)}, tmp)
+                if base == spec:
+                    return data
+    if base != spec:
+        data.splits = partition(spec, data.store.y, root)
+        data.info.options["split_seed"] = spec.split_seed
+    _manifest(root, spec, data)
+    return data

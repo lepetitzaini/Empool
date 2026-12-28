@@ -22,7 +22,7 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from Lefschetz.Datasets import load, loader  # noqa: E402
+from Lefschetz.data import load_spec, loader  # noqa: E402
 from Lefschetz.Model import TrainabilityCheck, check_deterministic, count_parameters  # noqa: E402
 from Lefschetz.Training import Config, Stats, build_model, resolve_device, train_step  # noqa: E402
 
@@ -40,8 +40,7 @@ def main(argv: list[str]) -> None:
     else:
         print(f"device: cpu (no CUDA), torch {torch.__version__}")
 
-    data = load(cfg.dataset, cfg.root, max_ring=cfg.max_ring, task=cfg.task, features=cfg.features,
-                split_seed=cfg.split_seed, subdivide_test=cfg.subdivide_test)
+    data = load_spec(cfg.dataset_spec(), cfg.root)
     info = data.info
     batches = []
     for b in loader(data, "train", cfg.batch_size, shuffle=True, seed=0):

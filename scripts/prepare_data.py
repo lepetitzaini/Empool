@@ -11,7 +11,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from Lefschetz.Datasets import load  # noqa: E402
+from Lefschetz.data import load_spec, manifest_path  # noqa: E402
 from Lefschetz.Training import Config  # noqa: E402
 
 
@@ -22,8 +22,9 @@ def main(argv: list[str]) -> None:
     for path in paths:
         cfg = Config.from_file(path, [f"{k}={v}" for k, v in extra.items()])
         start = time.time()
-        data = load(cfg.dataset, cfg.root, max_ring=cfg.max_ring, task=cfg.task, features=cfg.features,
-                    split_seed=cfg.split_seed, subdivide_test=cfg.subdivide_test, workers=workers)
+        spec = cfg.dataset_spec()
+        data = load_spec(spec, cfg.root, workers=workers)
+        print(f"{spec.lifting} / {spec.split_protocol} -> {manifest_path(cfg.root, spec)}")
         print(f"{path}: {data!r} ({time.time() - start:.0f}s)")
 
 

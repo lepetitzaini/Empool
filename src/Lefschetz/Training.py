@@ -44,7 +44,7 @@ import torch.nn.functional as F
 from filelock import FileLock
 from torch import Tensor
 
-from .Datasets import Batch, Data, DatasetInfo, load, loader
+from .data import Batch, Data, DatasetInfo, DatasetSpec, load_spec, loader
 from .MatchingSampler import MatchingSample, ProbabilityRequest
 from .FeaturePooling import PoolingMode, check_feature_pooling
 from .FlowMP import MessagePassing, check_message_passing
@@ -58,6 +58,11 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Settings that must agree before reusing a checkpoint."""
     operational = {"out", "name", "resume", "epochs", "time_limit", "num_workers", "check_steps", "device",
                    "log_t1_entropy"}
+    # Preserve checkpoint compatibility and run IDs for the original data protocol.
+    for key, default in (("lifting", "auto"), ("split_protocol", "auto"), ("fold", 0),
+                         ("num_folds", 10), ("eval_seed", None), ("min_class", 50), ("version", "latest")):
+        if settings.get(key, default) == default:
+            operational.add(key)
     if settings.get("block_layout", "auto") == "auto":
         operational.add("block_layout")  # preserve run IDs of existing configs
     # Missing fields in older checkpoints imply legacy pooling.
@@ -88,6 +93,13 @@ class Config:
     features: str = "none"                  # MANTRA: none | degree
     split_seed: int = 0                     # MANTRA
     subdivide_test: bool = False            # MANTRA: also evaluate on the subdivided test set
+    lifting: str = dataclasses.field(default="auto", kw_only=True)
+    split_protocol: str = dataclasses.field(default="auto", kw_only=True)
+    fold: int = dataclasses.field(default=0, kw_only=True)
+    num_folds: int = dataclasses.field(default=10, kw_only=True)
+    min_class: int = dataclasses.field(default=50, kw_only=True)
+    version: str = dataclasses.field(default="latest", kw_only=True)
+    eval_seed: Optional[int] = dataclasses.field(default=None, kw_only=True)
     # model
     channels: int = 64
     encoder_layers: int = 2
@@ -173,6 +185,12 @@ class Config:
         parts = [self.dataset] + ([self.task] if self.task else []) + [f"s{self.seed}"]
         encoded = json.dumps(_experiment(dataclasses.asdict(self)), sort_keys=True, separators=(",", ":")).encode()
         return "-".join([*parts, hashlib.sha256(encoded).hexdigest()[:16]])
+
+    def dataset_spec(self) -> DatasetSpec:
+        return DatasetSpec(self.dataset, lifting=self.lifting, max_ring=self.max_ring,
+                           task=self.task, features=self.features, split_protocol=self.split_protocol,
+                           split_seed=self.split_seed, fold=self.fold, num_folds=self.num_folds,
+                           min_class=self.min_class, version=self.version, subdivide_test=self.subdivide_test)
 
     def replace(self, **changes) -> Config:
         unknown = set(changes) - {f.name for f in dataclasses.fields(self)}
@@ -361,7 +379,8 @@ def evaluate(model: EmpoolNet, batches, cfg: Config, info: DatasetInfo, device: 
     model.eval()
     sample = cfg.eval_mode == "sample"
     copies = cfg.eval_copies if sample and model.pools else 1
-    generator = torch.Generator(device=device).manual_seed(cfg.seed) if sample and model.pools else None
+    seed = cfg.seed if cfg.eval_seed is None else cfg.eval_seed
+    generator = torch.Generator(device=device).manual_seed(seed) if sample and model.pools else None
     stats = Stats()
     all_scores, all_y, loss_sum, n = [], [], 0.0, 0
     for batch in batches:
@@ -428,8 +447,7 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     started = time.time()
 
     if data is None:
-        data = load(cfg.dataset, cfg.root, max_ring=cfg.max_ring, task=cfg.task, features=cfg.features,
-                    split_seed=cfg.split_seed, subdivide_test=cfg.subdivide_test)
+        data = load_spec(cfg.dataset_spec(), cfg.root)
     info = data.info
     model = build_model(cfg, info).to(device)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg.lr,

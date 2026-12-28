@@ -66,6 +66,45 @@ data and sync the environment once on a compatible machine with shared
 storage. Run jobs from the same checkout with `uv run --no-sync` and the
 prepared cache. Recreate the environment on a new machine from `uv.lock`.
 
+## Dataset protocols
+
+Training, preparation and the GPU check resolve the same `DatasetSpec`.
+Existing YAML files keep their default lifting, split and run IDs.
+
+| Dataset | Default lifting | Other lifting | Default split |
+| --- | --- | --- | --- |
+| ZINC, ZINC-full, MolHIV, Peptides | `ring` | `graph` | `official` |
+| MANTRA-2, MANTRA-3 | `simplicial` | — | `stratified` (60/20/20) |
+
+For graph pooling comparisons, `lifting=graph` builds the undirected
+one-dimensional complex with vertex attributes only. Bond attributes and
+rings are omitted. Use the same example IDs across methods. Ring lifting
+keeps the existing bond features, ring sizes and per-dataset ring bounds.
+
+```sh
+uv run --no-sync python scripts/prepare_data.py configs/zinc.yaml lifting=graph
+uv run --no-sync python scripts/prepare_data.py configs/mantra2-orientability.yaml split_protocol=stratified_kfold num_folds=5 fold=0 split_seed=17
+```
+
+Pass the same overrides to `scripts/train.py`. On MANTRA, `split_seed`
+controls partition generation independently of the training `seed`. Sampled
+evaluation uses `eval_seed` if supplied and defaults to the training seed.
+With K folds, fold i is test and (i + 1) modulo K is validation. The rest
+form the training set. Use zero-based folds, K ≥ 3 and at least K examples
+per stratum. For `split_protocol=predefined`, provide
+`<root>/predefined/<dataset>.json` with keys `train`, `val`, `test` and
+arrays of zero-based indices in original MANTRA order. Use a separate
+root for a different predefined partition. Subdivision follows splitting
+and keeps the test order.
+
+Preparation prints the JSON manifest path under `<root>/splits/`. Its
+`splits` object contains the exact ordered indices for baseline loaders.
+A conflicting manifest raises an error. Check the source version and
+partition before preparing a new root. The first load of an older cache
+needs write access to create this manifest. Copy it with `processed/` and
+any `predefined/` files for offline use. Workers sharing a root rely on
+filesystem support for advisory locks and atomic rename.
+
 ## One-sample training
 
 Use `estimator=rb` for the root-marginalized estimator. The existing YAML
