@@ -90,8 +90,8 @@ class Config:
     root: str = "data"
     max_ring: Optional[int] = None          # molecules; default per dataset (Datasets.RING_DEFAULTS)
     task: Optional[str] = None              # MANTRA: orientability | betti | name
-    features: str = "none"                  # MANTRA: none | degree
-    split_seed: int = 0                     # MANTRA
+    features: str = "none"                  # MANTRA or TU vertex feature policy
+    split_seed: int = 0                     # generated partitions only
     subdivide_test: bool = False            # MANTRA: also evaluate on the subdivided test set
     lifting: str = dataclasses.field(default="auto", kw_only=True)
     split_protocol: str = dataclasses.field(default="auto", kw_only=True)

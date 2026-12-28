@@ -74,6 +74,7 @@ Existing YAML files keep their default lifting, split and run IDs.
 | Dataset | Default lifting | Other lifting | Default split |
 | --- | --- | --- | --- |
 | ZINC, ZINC-full, MolHIV, Peptides | `ring` | `graph` | `official` |
+| PROTEINS, NCI1, REDDIT-BINARY | `graph` | — | `published` (10 folds) |
 | MANTRA-2, MANTRA-3 | `simplicial` | — | `stratified` (60/20/20) |
 
 For graph pooling comparisons, `lifting=graph` builds the undirected
@@ -86,14 +87,14 @@ uv run --no-sync python scripts/prepare_data.py configs/zinc.yaml lifting=graph
 uv run --no-sync python scripts/prepare_data.py configs/mantra2-orientability.yaml split_protocol=stratified_kfold num_folds=5 fold=0 split_seed=17
 ```
 
-Pass the same overrides to `scripts/train.py`. On MANTRA, `split_seed`
+Pass the same overrides to `scripts/train.py`. For generated splits, `split_seed`
 controls partition generation independently of the training `seed`. Sampled
 evaluation uses `eval_seed` if supplied and defaults to the training seed.
-With K folds, fold i is test and (i + 1) modulo K is validation. The rest
+With `stratified_kfold`, fold i is test and (i + 1) modulo K is validation. The rest
 form the training set. Use zero-based folds, K ≥ 3 and at least K examples
 per stratum. For `split_protocol=predefined`, provide
 `<root>/predefined/<dataset>.json` with keys `train`, `val`, `test` and
-arrays of zero-based indices in original MANTRA order. Use a separate
+arrays of zero-based indices in original dataset order. Use a separate
 root for a different predefined partition. Subdivision follows splitting
 and keeps the test order.
 
@@ -104,6 +105,50 @@ partition before preparing a new root. The first load of an older cache
 needs write access to create this manifest. Copy it with `processed/` and
 any `predefined/` files for offline use. Workers sharing a root rely on
 filesystem support for advisory locks and atomic rename.
+
+### Q1.1 graph pooling on TU datasets
+
+The three pilot configs use the original [TU datasets](https://chrsmrrs.github.io/datasets/).
+Each graph becomes a simple undirected 1-complex. Vertex order and isolated
+vertices are preserved. Duplicate and reverse arcs collapse, loops are
+removed, and edge inputs are absent. The model uses two output logits and
+cross-entropy, with accuracy as the primary metric.
+
+| Config | Graphs | Default vertex inputs | Other choices for `features` |
+| --- | ---: | --- | --- |
+| `configs/proteins.yaml` | 1,113 | One continuous attribute and three one-hot label columns | `labels`, `constant`, `degree` |
+| `configs/nci1.yaml` | 4,110 | 37 one-hot label columns | `constant`, `degree` |
+| `configs/reddit-binary.yaml` | 2,000 | A scalar one | `degree` |
+
+`degree` gives log(1 + undirected degree) after simplification. Keep the
+same feature policy and manifest for every method in a comparison. The YAML
+training settings are pilot choices, independent of the split source.
+
+```sh
+uv run --no-sync python scripts/prepare_data.py configs/proteins.yaml configs/nci1.yaml configs/reddit-binary.yaml
+uv run --no-sync python scripts/gpu_check.py configs/proteins.yaml steps=1
+uv run --no-sync python scripts/train.py configs/proteins.yaml fold=0 seed=0
+```
+
+`published` uses the [Errica et al. fold files](https://github.com/diningphil/gnn-comparison/tree/c524e97193e31195370efc2c3c344dd1d8f5c460/data_splits)
+with their original training, validation and test indices. The files are
+`CHEMICAL/PROTEINS_full`, `CHEMICAL/NCI1` and `COLLABORATIVE_1/REDDIT-BINARY`.
+PROTEINS and PROTEINS_full share graph indicators, adjacency, graph labels
+and vertex labels. Only indices come from the full variant. Changing the
+REDDIT-BINARY input policy keeps its original fold file.
+
+Choose `fold=0` through `fold=9` and leave `split_seed=0` for published
+folds. One preparation downloads the entire fold file. The graph store is
+shared across folds, and each requested fold gets a separate manifest.
+For offline runs, copy both `processed/` and the full `splits/` directory,
+including `splits/sources/`. Preparing a different feature policy also
+requires the original archive under `tu/`.
+
+A missing or changed download fails explicitly. For a separate split
+sensitivity experiment use `split_protocol=stratified_kfold split_seed=17`.
+The generated protocol rotates the validation fold. It has different
+training and validation sizes from the published protocol. A single
+`stratified` 60/20/20 split and local `predefined` indices are also supported.
 
 ## One-sample training
 

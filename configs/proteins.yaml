@@ -1,0 +1,19 @@
+# Q1.1 graph inputs. Paper folds are zero-based. Override seed separately.
+dataset: proteins
+lifting: graph
+features: native
+split_protocol: published
+fold: 0
+num_folds: 10
+# Initial settings for a pilot. Select hyperparameters on validation only.
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: sum
+message_passing: flow
+feature_pooling: full
+estimator: rb
+batch_size: 32
+eval_batch_size: 32
+epochs: 100

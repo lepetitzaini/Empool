@@ -42,6 +42,8 @@ def _store_path(root, spec) -> Path:
         tag = "-".join(f"{k}={getattr(spec, k)}" for k in fields)
     elif spec.lifting == "graph":
         tag = "lifting=graph"
+        if spec.features != "none":
+            tag += f"-features={spec.features}"
     else:
         tag = _digest(asdict(spec))
     return Path(root, "processed", f"{spec.name}-{tag}-v{CONVERTER_VERSION}.pt")
@@ -120,12 +122,20 @@ def load_cached(spec, adapter, root, workers, verify, force):
                 data = _read(path)
             else:
                 data = adapter.convert(base, root, workers, verify)
-                _manifest(root, base, data)
+                if adapter.partition is None:
+                    _manifest(root, base, data)
                 with atomic_path(path) as tmp:
                     torch.save({"store": data.store.state(), "splits": data.splits, "info": asdict(data.info)}, tmp)
-                if base == spec:
+                if base == spec and adapter.partition is None:
                     return data
-    if base != spec:
+    if adapter.partition is not None:
+        options = spec.split_options()
+        if (data.info.options.get("archive_sha256") != options.get("archive_sha256")
+                or data.info.options.get("features") != spec.features):
+            raise ValueError(f"processed graph cache does not match requested source or features: {path}")
+        data.splits = adapter.partition(spec, data.store.y, root)
+        data.info.options.update(options, split_protocol=spec.split_protocol)
+    elif base != spec:
         data.splits = partition(spec, data.store.y, root)
         data.info.options["split_seed"] = spec.split_seed
     _manifest(root, spec, data)

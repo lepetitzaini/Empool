@@ -3,7 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .adapters import mantra, molecular
+from .adapters import mantra, molecular, tu
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class Adapter:
     liftings: tuple[str, ...]
     protocols: tuple[str, ...]
     max_ring: int | None = None
+    partition: Callable | None = None  # attach after loading a split-independent store
 
 
 RING_DEFAULTS = {"zinc": 18, "zinc-full": 18, "molhiv": 6, "peptides-func": 8, "peptides-struct": 8}
@@ -20,6 +21,9 @@ REGISTRY = {
     name: Adapter(molecular.convert, name.split("-")[0], ("ring", "graph"), ("official",), bound)
     for name, bound in RING_DEFAULTS.items()
 }
+for name in tu.SOURCES:
+    REGISTRY[name] = Adapter(tu.convert, name, ("graph",),
+                             ("published", "stratified_kfold", "stratified", "predefined"), partition=tu.splits)
 for name in ("mantra-2", "mantra-3"):
     REGISTRY[name] = Adapter(mantra.convert, name, ("simplicial",), ("stratified", "stratified_kfold", "predefined"))
 
@@ -67,9 +71,20 @@ class DatasetSpec:
         if self.split_protocol == "stratified_kfold":
             if self.num_folds < 3 or not 0 <= self.fold < self.num_folds:
                 raise ValueError("require num_folds >= 3 and 0 <= fold < num_folds")
+        elif self.split_protocol == "published":
+            if self.num_folds != 10 or not 0 <= self.fold < 10 or self.split_seed != 0:
+                raise ValueError("published splits require num_folds=10, fold in 0..9 and split_seed=0")
         elif self.fold != 0 or self.num_folds != 10:
             raise ValueError("fold and num_folds require stratified_kfold")
-        if self.name.startswith("mantra-"):
+        if self.name in tu.SOURCES:
+            choices = tu.SOURCES[self.name].features
+            if self.features == "none":  # legacy default for unspecified features
+                object.__setattr__(self, "features", choices[0])
+            if self.features not in choices:
+                raise ValueError(f"{self.name} requires features in {choices}")
+            if self.task is not None or self.subdivide_test or self.min_class != 50 or self.version != "latest":
+                raise ValueError("MANTRA options do not apply to TU datasets")
+        elif self.name.startswith("mantra-"):
             if self.task not in ("orientability", "betti", "name"):
                 raise ValueError("MANTRA needs task = 'orientability', 'betti' or 'name'")
             if self.features not in ("none", "degree"):
@@ -89,6 +104,11 @@ class DatasetSpec:
                 result["min_class"] = self.min_class
         if self.split_protocol.startswith("stratified"):
             result["split_seed"] = self.split_seed
+        if self.split_protocol == "published":
+            source = tu.SOURCES[self.name]
+            result.update(source=tu.SPLIT_REVISION, split_path=source.split_path, fold=self.fold, num_folds=10)
+        if self.name in tu.SOURCES:
+            result["archive_sha256"] = tu.SOURCES[self.name].archive_sha256
         if self.split_protocol == "stratified_kfold":
             result.update(fold=self.fold, num_folds=self.num_folds)
         return result
