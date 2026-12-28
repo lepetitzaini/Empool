@@ -40,7 +40,7 @@ class MatchingSampler:
     Scores are conditioned first. The shift changes nothing; the clamps act only where they bind:
         - shift: subtract each graph's largest root score. P(F) is unchanged, since every forest
           on n nodes has exactly n factors (one root or parent link per node).
-        - span:  then a >= -span, so that every weight lies in [e^-span, e^gap].
+        - span:  then a >= -span, so root weights lie in [e^-span, 1].
         - gap:   b(sigma) <= a(x) + gap at both ends. A walk then stops at each visit with
           probability >= 1 / (1 + deg(x) e^gap), which bounds the cycle-popping rounds and the
           condition number of the Jacobi-scaled M by 1 + 2 deg_max e^gap.
@@ -70,6 +70,8 @@ class MatchingSampler:
         gap:  b - a <= gap at both ends of every link (None: no cap). Sets the tradeoff between how
               strongly links can beat roots and sampling cost.
         span: a >= max a - span within each graph (None: no floor).
+        preserve_margin: lift coupled link scores by the change in the smaller root
+            score when span binds. Used with the two-sided scorer.
         rule: pairing rule of PairingGraph.build.
         dtype: precision of the linear algebra and of the Gumbel keys (float64 keeps K accurate
               under TF32 and when gap is large).
@@ -88,7 +90,7 @@ class MatchingSampler:
     """
 
     __slots__ = ("gap", "span", "rule", "dtype", "check_every", "fallback", "fallback_max_nodes", "max_rounds",
-                 "block_layout", "first_check", "compact_threshold")
+                 "block_layout", "first_check", "compact_threshold", "preserve_margin")
 
     def __init__(
         self,
@@ -103,12 +105,14 @@ class MatchingSampler:
         block_layout: Literal["auto", "component", "graph"] = "auto",
         first_check: int = 4,
         compact_threshold: float = 0.5,
+        preserve_margin: bool = False,
     ) -> None:
         if block_layout not in ("auto", "component", "graph"):
             raise ValueError(f"unknown block_layout {block_layout!r}")
         self.block_layout = block_layout
         self.gap = gap
         self.span = span
+        self.preserve_margin = preserve_margin
         self.rule = canonical_rule(rule)
         self.dtype = dtype
         self.check_every = int(check_every)
@@ -399,7 +403,13 @@ class MatchingSampler:
         shift = shift.scatter_reduce(0, node_graph, a, "amax")
         a = a - shift[node_graph]
         if self.span is not None:
-            a = a.clamp(min=-self.span)
+            floored = a.clamp(min=-self.span)
+            if self.preserve_margin:
+                # Otherwise flooring a root would silently lower the effective
+                # margin. Ground links use e1s == e0, so the same rule applies.
+                lift = floored - a
+                b = b + torch.maximum(lift[e0], lift[e1s])
+            a = floored
         b = b - shift[node_graph[e0]]
         if self.gap is not None:
             b = torch.minimum(b, torch.minimum(a[e0], a[e1s]) + self.gap)
