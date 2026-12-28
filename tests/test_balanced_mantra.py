@@ -136,3 +136,73 @@ def test_balanced_configs_and_checkpoint_compatibility():
 def test_invalid_balancing_options(kwargs):
     with pytest.raises(ValueError):
         DatasetSpec("mantra-2", **{"balanced": True, "task": "homeomorphism", **kwargs})
+
+
+def test_vertex_cap_separates_cohorts(cohort, tmp_path):
+    capped = replace(cohort, max_vertices=10)
+    assert manifest_path(tmp_path, capped) != manifest_path(tmp_path, cohort)
+    assert cache_path(tmp_path, capped) != cache_path(tmp_path, cohort)
+    assert "max_vertices" not in cohort.split_options()
+    assert load_spec(capped, tmp_path).store.num_cells[:, 0].max() == 10
+    with pytest.raises(ValueError, match="exceeds max_vertices"):
+        load_spec(replace(cohort, max_vertices=9), tmp_path)
+    with pytest.raises(ValueError, match="max_vertices"):
+        DatasetSpec("zinc", max_vertices=10)
+    with pytest.raises(ValueError, match="max_vertices"):
+        replace(capped, max_vertices=False)
+
+
+def test_subdivision_shards_share_geometry_only(cohort, tmp_path, monkeypatch):
+    from Lefschetz.data import subdivisions
+
+    data = load_spec(cohort, tmp_path)
+    other = load_spec(replace(cohort, task="orientability"), tmp_path)
+    ids, store = next(subdivisions.subdivision_shards(data, tmp_path, "v13"))
+    assert ids == data.splits["test"].tolist()
+    assert store.num_cells[:, 0].tolist() == [13, 13]
+    assert torch.equal(store.y, data.store.y[ids])
+    monkeypatch.setattr(subdivisions, "subdivide", lambda *a, **k: pytest.fail("rebuilt cache"))
+    again, binary = next(subdivisions.subdivision_shards(other, tmp_path, "v13"))
+    assert ids == again and torch.equal(binary.y, 1.0 - store.y.float())
+    assert torch.equal(binary.mu_index[2], store.mu_index[2])
+    path, = (tmp_path / "processed" / "subdivisions").glob("*/*.pt")
+    payload = torch.load(path, weights_only=True)
+    payload["parents"].reverse()
+    torch.save(payload, path)
+    with pytest.raises(ValueError, match="parents"):
+        next(subdivisions.subdivision_shards(data, tmp_path, "v13"))
+
+
+@pytest.mark.parametrize("task", ["homeomorphism", "orientability"])
+def test_checkpoint_evaluation(cohort, task, tmp_path):
+    from Lefschetz.Generalization import evaluate_subdivisions
+    from Lefschetz.Training import build_model
+
+    cfg = Config(dataset=cohort.name, balanced=True, task=task, target_count=5, channels=8,
+                 root=str(tmp_path), device="cpu", pools=1, eval_mode="sample", eval_copies=2)
+    data = load_spec(cfg.dataset_spec(), tmp_path)
+    path = tmp_path / "best.pt"
+    state = dict(model=build_model(cfg, data.info).state_dict(), config=asdict(cfg), epoch=2,
+                 split_sha256=data.info.options["split_sha256"])
+    torch.save(state, path)
+    before = path.read_bytes()
+    report = evaluate_subdivisions(path, controls=True)
+    assert report["split_verified"] and report["eval_copies"] == 2
+    assert report["id"]["parents"] == data.splits["test"].tolist()
+    assert len(report["variants"]) == 7
+    for view in report["variants"].values():
+        assert view["parents"] == report["id"]["parents"]
+        assert view["metrics"]["euler_rf"]["agreement"] == 1
+        assert view["metrics"]["model"]["id"] == report["id"]["metrics"]["model"]
+    assert path.read_bytes() == before
+    repeat = evaluate_subdivisions(path, variants=["v21"])
+    assert repeat["variants"]["v21"]["predictions"]["model"] == report["variants"]["v21"]["predictions"]["model"]
+    with pytest.raises(ValueError, match="larger target"):
+        evaluate_subdivisions(path, variants=["v4"])
+    torch.save(dict(state, split_sha256="different"), path)
+    with pytest.raises(ValueError, match="checkpoint split"):
+        evaluate_subdivisions(path)
+    del state["split_sha256"]
+    del state["config"]["max_vertices"]
+    torch.save(state, path)
+    assert not evaluate_subdivisions(path, variants=["stellar75"])["split_verified"]

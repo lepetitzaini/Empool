@@ -28,7 +28,8 @@ def load(name: str, root: str = "data", max_ring: Optional[int] = None, task: Op
          features: str = "none", split_seed: int = 0, subdivide_test: bool = False, min_class: int = 50,
          verify: int = 1000, workers: int = 0, force: bool = False, version: str = "latest", *,
          lifting: str = "auto", split_protocol: str = "auto", fold: int = 0, num_folds: int = 10,
-         balanced: bool = False, balance_seed: int = 42, target_count: int | None = None, n_moves: int = 30) -> Data:
+         balanced: bool = False, balance_seed: int = 42, target_count: int | None = None, n_moves: int = 30,
+         max_vertices: int | None = None) -> Data:
     """Convert once and reuse the store. See DatasetSpec for representation and split options.
 
     verify checks up to this many MANTRA examples during conversion (-1 for all).
@@ -37,5 +38,6 @@ def load(name: str, root: str = "data", max_ring: Optional[int] = None, task: Op
     spec = DatasetSpec(name, lifting=lifting, max_ring=max_ring, task=task, features=features,
                        split_protocol=split_protocol, split_seed=split_seed, fold=fold, num_folds=num_folds,
                        subdivide_test=subdivide_test, min_class=min_class, version=version,
-                       balanced=balanced, balance_seed=balance_seed, target_count=target_count, n_moves=n_moves)
+                       balanced=balanced, balance_seed=balance_seed, target_count=target_count, n_moves=n_moves,
+                       max_vertices=max_vertices)
     return load_spec(spec, root, verify=verify, workers=workers, force=force)

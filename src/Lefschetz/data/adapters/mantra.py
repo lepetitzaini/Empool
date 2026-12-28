@@ -56,6 +56,11 @@ def _mantra_item(args):
     top = np.asarray(triangulation, dtype=np.int64) - 1
     if subdivide:
         top = barycentric_subdivision(top)
+    return _pack(*mantra_complex(top, dim, features))
+
+
+def mantra_complex(top, dim, features):
+    """Lift zero-based facets, computing features on the actual input triangulation."""
     cx, _ = simplicial_complex(top, dim=dim)
     x: list[Optional[Tensor]] = [None] * (dim + 1)
     if features == "degree":
@@ -67,7 +72,7 @@ def _mantra_item(args):
             if k < dim:
                 cofaces.index_add_(0, cx.mu_index[k + 1][1], cx.mu(k + 1).float())
             x[k] = torch.stack([faces, cofaces], 1).log1p()
-    return _pack(cx, x)
+    return cx, x
 
 
 def convert(spec, root, workers, verify) -> Data:
@@ -104,6 +109,8 @@ def convert(spec, root, workers, verify) -> Data:
     if spec.balanced:
         info.options.update(spec.split_options(), cohort=description)
     complexes, x = _unpack_all(_map(_mantra_item, [(e["triangulation"], dim, features, False) for e in raw], workers))
+    if spec.max_vertices is not None and any(cx.num_cells[0] > spec.max_vertices for cx in complexes):
+        raise ValueError("balanced MANTRA cohort exceeds max_vertices")
     if verify:
         _verify_mantra(raw, complexes, verify, split_seed)
     store = ComplexStore.build(complexes, x, y)

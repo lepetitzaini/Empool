@@ -35,12 +35,16 @@ def _generate(spec, root, dim):
     archive = Path(root, "mantra", spec.version, f"{dim}_manifolds.json.gz")
     if hashlib.sha256(archive.read_bytes()).hexdigest() != RAW_SHA256[dim]:
         raise ValueError(f"MANTRA source checksum mismatch: {archive}")
+    if spec.max_vertices is not None:
+        raw = [e for e in raw if e["n_vertices"] <= spec.max_vertices]
+        if not raw:
+            raise ValueError("max_vertices excludes every MANTRA source")
     for entry in raw:
         # The balancer carries extra fields through both gluing and Pachner moves.
         entry["source_id"] = entry["id"]
     classes = [kind.value for kind in (Manifold2Type if dim == 2 else Manifold3Type)]
     rows = balancing.balance_dataset(raw, target_count=spec.target_count, seed=spec.balance_seed,
-                                     n_moves=spec.n_moves, use_surgery=dim == 2, max_vertices=None)
+                                     n_moves=spec.n_moves, use_surgery=dim == 2, max_vertices=spec.max_vertices)
     return classes, rows
 
 
@@ -74,8 +78,9 @@ def _describe(rows, classes, dim, target_count):
 
 def cohort(spec, root, dim):
     """Cache the expensive upstream generation independently of features, task and split."""
+    cap = "" if spec.max_vertices is None else f"-v{spec.max_vertices}"
     path = Path(root, "mantra", spec.version,
-                f"balanced-{dim}-{REVISION[:12]}-{spec.target_count}-{spec.n_moves}-{spec.balance_seed}.json.gz")
+                f"balanced-{dim}-{REVISION[:12]}-{spec.target_count}-{spec.n_moves}-{spec.balance_seed}{cap}.json.gz")
     if path.exists():
         with gzip.open(path, "rt", encoding="utf-8") as f:
             classes, rows = json.load(f)

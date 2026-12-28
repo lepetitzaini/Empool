@@ -49,6 +49,7 @@ class DatasetSpec:
     balance_seed: int = 42
     target_count: int | None = None
     n_moves: int = 30
+    max_vertices: int | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "name", self.name.lower())
@@ -83,6 +84,9 @@ class DatasetSpec:
             raise ValueError("fold and num_folds require stratified_kfold")
         if type(self.balanced) is not bool:
             raise ValueError("balanced must be a boolean")
+        if self.max_vertices is not None:
+            if not self.balanced or type(self.max_vertices) is not int or self.max_vertices < 1:
+                raise ValueError("max_vertices requires balanced MANTRA and a positive integer")
         if self.balanced:
             if not self.name.startswith("mantra-") or self.task not in ("name", "homeomorphism", "orientability"):
                 raise ValueError("balanced MANTRA requires task=homeomorphism or orientability")
@@ -127,6 +131,8 @@ class DatasetSpec:
         if self.balanced:
             result.update(task="homeomorphism", balanced=True, balance_seed=self.balance_seed,
                           target_count=self.target_count, n_moves=self.n_moves, balancer=balanced_mantra.REVISION)
+            if self.max_vertices is not None:
+                result["max_vertices"] = self.max_vertices
         if self.split_protocol.startswith("stratified"):
             result["split_seed"] = self.split_seed
         if self.split_protocol == "published":

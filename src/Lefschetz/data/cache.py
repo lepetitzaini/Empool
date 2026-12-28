@@ -50,7 +50,7 @@ def _store_path(root, spec) -> Path:
     else:
         # Keep the pre-balancing key for existing subdivided k-fold/predefined caches.
         tag = _digest({k: v for k, v in asdict(spec).items()
-                       if k not in {"balanced", "target_count", "balance_seed", "n_moves"}})
+                       if k not in {"balanced", "target_count", "balance_seed", "n_moves", "max_vertices"}})
     return Path(root, "processed", f"{spec.name}-{tag}-v{CONVERTER_VERSION}.pt")
 
 
@@ -106,6 +106,8 @@ def _manifest(root, spec, data: Data):
                    for a, b in (("train", "val"), ("train", "test"), ("val", "test"))}
         record.update(cohort=cohort, type_ids=y[:size, 0].tolist(), shared_source_counts=overlap)
         data.info.options["shared_source_counts"] = overlap
+        digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        data.info.options.update(type_ids=record["type_ids"], split_sha256=digest)
     path = manifest_path(root, spec)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)

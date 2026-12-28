@@ -205,6 +205,62 @@ tasks select checkpoints by balanced accuracy (mean class recall) and
 also log accuracy and macro F1. A smoke run with a reduced target count
 is for pipeline checks only.
 
+### Q2 paired subdivision evaluation
+
+For the fixed vertex targets, use `max_vertices=20` in 2D and
+`max_vertices=30` in 3D **during both preparation and training**.
+The cap filters original sources and constrains balancing. It creates a
+different cohort, split manifest and run directory. Omitting it retains
+the earlier uncapped protocol. A small 2D example follows.
+
+```sh
+cfg=configs/mantra2-balanced-homeomorphism.yaml
+uv run --no-sync python scripts/prepare_data.py "$cfg" target_count=32 max_vertices=20 verify=-1
+uv run --no-sync python scripts/train.py "$cfg" target_count=32 max_vertices=20 name=q2-smoke epochs=1 device=cpu channels=8
+uv run --no-sync python scripts/evaluate_subdivisions.py runs/q2-smoke/best.pt --controls
+```
+
+For benchmark runs, use the full target counts and normal training
+settings. Leave `subdivide_test=false` and evaluate once after model
+selection on the original validation split. The evaluator freezes
+`best.pt` and checks its balanced split fingerprint. Earlier checkpoints
+without a fingerprint are flagged with `split_verified=false`. Check their
+original manifest manually. For uncapped runs, use
+`--variants stellar75 stellar100 barycentric` or specify vertex targets
+above the original sizes. An unreachable target fails before inference.
+
+| Shift | 2D | 3D | Test parents |
+| --- | --- | --- | --- |
+| Exact vertex count | `v21` through `v24` | `v31` through `v34` | All |
+| Fraction of original facets split | `stellar75`, `stellar100` | Same | All |
+| All chains of faces | `barycentric` | Same | Up to 100 largest per homeomorphism type |
+
+Each stellar move replaces a facet by cones over its boundary. The
+75% count rounds to the nearest integer, ties to even. Larger targets
+extend the same per-parent random permutation, exhausting each generation
+before splitting children. Set `--subdivision-seed` separately from training
+and sampling seeds. Barycentric selection ranks by original vertex count,
+breaking ties by sample ID, including for orientability. Override the limit
+with `--bary-per-type`. The data API `Lefschetz.data.subdivisions.subdivision_shards`
+yields parent indices and local stores for other models. It rebuilds degree
+features and checks chain conditions and simplex counts. Both tasks share
+the geometry cache under `processed/subdivisions/`.
+
+The evaluator uses the checkpoint's MAP or sample settings by default.
+Use `--eval-mode sample --eval-copies 8` for probability averaging.
+Each view starts from the same evaluation seed. Keep batch sizes fixed
+for repeatability. Barycentric batches contain one parent. Use `--root`
+or `--device` to move evaluation to another host. Optional `--controls`
+fits two 100-tree random forests on the original training split, one on
+simplex counts through the top dimension and one on Euler characteristic.
+
+The default report is `subdivisions.json` beside the checkpoint. Use
+`--output` to keep separate reports. Each variant lists parent indices,
+counts, predictions, agreement, accuracy, macro F1 and balanced accuracy.
+The ID baseline for each variant uses exactly its own parents. A positive
+`drop_pp` is the loss in balanced accuracy in percentage points. Metrics
+other than `drop_pp` are fractions.
+
 ## One-sample training
 
 Use `estimator=rb` for the root-marginalized estimator. The existing YAML

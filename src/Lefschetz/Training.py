@@ -61,7 +61,8 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     # Preserve checkpoint compatibility and run IDs for the original data protocol.
     for key, default in (("lifting", "auto"), ("split_protocol", "auto"), ("fold", 0),
                          ("num_folds", 10), ("eval_seed", None), ("min_class", 50), ("version", "latest"),
-                         ("balanced", False), ("balance_seed", 42), ("target_count", None), ("n_moves", 30)):
+                         ("balanced", False), ("balance_seed", 42), ("target_count", None), ("n_moves", 30),
+                         ("max_vertices", None)):
         if settings.get(key, default) == default:
             operational.add(key)
     if settings.get("block_layout", "auto") == "auto":
@@ -105,6 +106,7 @@ class Config:
     balance_seed: int = dataclasses.field(default=42, kw_only=True)
     target_count: Optional[int] = dataclasses.field(default=None, kw_only=True)
     n_moves: int = dataclasses.field(default=30, kw_only=True)
+    max_vertices: int | None = dataclasses.field(default=None, kw_only=True)
     # model
     channels: int = 64
     encoder_layers: int = 2
@@ -197,7 +199,7 @@ class Config:
                            split_seed=self.split_seed, fold=self.fold, num_folds=self.num_folds,
                            min_class=self.min_class, version=self.version, subdivide_test=self.subdivide_test,
                            balanced=self.balanced, balance_seed=self.balance_seed,
-                           target_count=self.target_count, n_moves=self.n_moves)
+                           target_count=self.target_count, n_moves=self.n_moves, max_vertices=self.max_vertices)
 
     def replace(self, **changes) -> Config:
         unknown = set(changes) - {f.name for f in dataclasses.fields(self)}
@@ -464,6 +466,9 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     if data is None:
         data = load_spec(cfg.dataset_spec(), cfg.root)
     info = data.info
+    split_hash = info.options.get("split_sha256")
+    if saved is not None and saved["state"].get("split_sha256", split_hash) != split_hash:
+        raise ValueError("balanced MANTRA split differs from the checkpoint")
     model = build_model(cfg, info).to(device)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg.lr,
                                  weight_decay=cfg.weight_decay)
@@ -475,6 +480,8 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     evals = {s: loader(data, s, cfg.eval_batch_size, num_workers=cfg.num_workers, pin_memory=pin) for s in splits}
 
     state = {"epoch": 0, "best": None, "best_epoch": None, "best_metrics": None, "stopped": False}
+    if split_hash is not None:
+        state["split_sha256"] = split_hash
     if saved is not None:
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
@@ -532,7 +539,8 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
             if state["best"] is None or sign * val > sign * state["best"]:
                 state.update(best=val, best_epoch=epoch + 1,
                              best_metrics={k: v for k, v in row.items() if k.startswith(("val_", "test"))})
-                torch.save({"model": model.state_dict(), "epoch": epoch + 1, "config": dataclasses.asdict(cfg)},
+                torch.save({"model": model.state_dict(), "epoch": epoch + 1, "config": dataclasses.asdict(cfg),
+                            "split_sha256": state.get("split_sha256")},
                            os.path.join(run_dir, "best.pt"))
             if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                 scheduler.step(val)
