@@ -66,6 +66,201 @@ data and sync the environment once on a compatible machine with shared
 storage. Run jobs from the same checkout with `uv run --no-sync` and the
 prepared cache. Recreate the environment on a new machine from `uv.lock`.
 
+## Dataset protocols
+
+Training, preparation and the GPU check resolve the same `DatasetSpec`.
+Existing YAML files keep their default lifting, split and run IDs.
+
+| Dataset | Default lifting | Other lifting | Default split |
+| --- | --- | --- | --- |
+| ZINC, ZINC-full, MolHIV, Peptides | `ring` | `graph` | `official` |
+| PROTEINS, NCI1, REDDIT-BINARY | `graph` | — | `published` (10 folds) |
+| MANTRA-2, MANTRA-3 | `simplicial` | — | `stratified` (60/20/20) |
+
+For graph pooling comparisons, `lifting=graph` builds the undirected
+one-dimensional complex with vertex attributes only. Bond attributes and
+rings are omitted. Use the same example IDs across methods. Ring lifting
+keeps the existing bond features, ring sizes and per-dataset ring bounds.
+
+```sh
+uv run --no-sync python scripts/prepare_data.py configs/zinc.yaml lifting=graph
+uv run --no-sync python scripts/prepare_data.py configs/mantra2-orientability.yaml split_protocol=stratified_kfold num_folds=5 fold=0 split_seed=17
+```
+
+Pass the same overrides to `scripts/train.py`. For generated splits, `split_seed`
+controls partition generation independently of the training `seed`. Sampled
+evaluation uses `eval_seed` if supplied and defaults to the training seed.
+With `stratified_kfold`, fold i is test and (i + 1) modulo K is validation. The rest
+form the training set. Use zero-based folds, K ≥ 3 and at least K examples
+per stratum. For `split_protocol=predefined`, provide
+`<root>/predefined/<dataset>.json` with keys `train`, `val`, `test` and
+arrays of zero-based indices in original dataset order. Use a separate
+root for a different predefined partition. Subdivision follows splitting
+and keeps the test order.
+
+Preparation prints the JSON manifest path under `<root>/splits/`. Its
+`splits` object contains the exact ordered indices for baseline loaders.
+A conflicting manifest raises an error. Check the source version and
+partition before preparing a new root. The first load of an older cache
+needs write access to create this manifest. Copy it with `processed/` and
+any `predefined/` files for offline use. Workers sharing a root rely on
+filesystem support for advisory locks and atomic rename.
+
+### Q1.1 graph pooling on TU datasets
+
+The three pilot configs use the original [TU datasets](https://chrsmrrs.github.io/datasets/).
+Each graph becomes a simple undirected 1-complex. Vertex order and isolated
+vertices are preserved. Duplicate and reverse arcs collapse, loops are
+removed, and edge inputs are absent. The model uses two output logits and
+cross-entropy, with accuracy as the primary metric.
+
+| Config | Graphs | Default vertex inputs | Other choices for `features` |
+| --- | ---: | --- | --- |
+| `configs/proteins.yaml` | 1,113 | One continuous attribute and three one-hot label columns | `labels`, `constant`, `degree` |
+| `configs/nci1.yaml` | 4,110 | 37 one-hot label columns | `constant`, `degree` |
+| `configs/reddit-binary.yaml` | 2,000 | A scalar one | `degree` |
+
+`degree` gives log(1 + undirected degree) after simplification. Keep the
+same feature policy and manifest for every method in a comparison. The YAML
+training settings are pilot choices, independent of the split source.
+
+```sh
+uv run --no-sync python scripts/prepare_data.py configs/proteins.yaml configs/nci1.yaml configs/reddit-binary.yaml
+uv run --no-sync python scripts/gpu_check.py configs/proteins.yaml steps=1
+uv run --no-sync python scripts/train.py configs/proteins.yaml fold=0 seed=0
+```
+
+`published` uses the [Errica et al. fold files](https://github.com/diningphil/gnn-comparison/tree/c524e97193e31195370efc2c3c344dd1d8f5c460/data_splits)
+with their original training, validation and test indices. The files are
+`CHEMICAL/PROTEINS_full`, `CHEMICAL/NCI1` and `COLLABORATIVE_1/REDDIT-BINARY`.
+PROTEINS and PROTEINS_full share graph indicators, adjacency, graph labels
+and vertex labels. Only indices come from the full variant. Changing the
+REDDIT-BINARY input policy keeps its original fold file.
+
+Choose `fold=0` through `fold=9` and leave `split_seed=0` for published
+folds. One preparation downloads the entire fold file. The graph store is
+shared across folds, and each requested fold gets a separate manifest.
+For offline runs, copy both `processed/` and the full `splits/` directory,
+including `splits/sources/`. Preparing a different feature policy also
+requires the original archive under `tu/`.
+
+A missing or changed download fails explicitly. For a separate split
+sensitivity experiment use `split_protocol=stratified_kfold split_seed=17`.
+The generated protocol rotates the validation fold. It has different
+training and validation sizes from the published protocol. A single
+`stratified` 60/20/20 split and local `predefined` indices are also supported.
+
+### Q2 balanced MANTRA
+
+The four `configs/mantra{2,3}-balanced-*.yaml` pilots use native simplicial
+complexes with a learned constant per dimension. The primary task is
+`homeomorphism`. The secondary task, `orientability`, reuses the exact same
+examples and indices. Legacy MANTRA configs retain their original labels,
+metrics and caches.
+
+| Dimension | Types | Target per type | Total target |
+| --- | ---: | ---: | ---: |
+| 2 | 22 | 2,500 | 55,000 |
+| 3 | 9 | 5,000 | 45,000 |
+
+Preparation uses the [pinned MANTRA balancer](https://github.com/aidos-lab/mantra/tree/34d90949f60b069de6b4bfda2dc003d9b0ece274)
+and checks the v0.0.19 release archives. The PyPI wheel with the same
+version lacks this module. After syncing the Empool environment, install
+the pinned code for preparation only. Its balancing routines use NetworkX,
+which Empool already installs. Keep `--no-sync` when using this extra code.
+
+```sh
+uv pip install --no-deps -r requirements-mantra.txt
+# Small end-to-end check on the real release
+uv run --no-sync python scripts/prepare_data.py configs/mantra?-balanced-*.yaml target_count=32 verify=-1
+uv run --no-sync python scripts/gpu_check.py configs/mantra3-balanced-homeomorphism.yaml target_count=32 steps=1 device=cpu
+# Full targets, once, on a host with internet and enough CPU memory
+uv run --no-sync python scripts/prepare_data.py configs/mantra?-balanced-*.yaml workers=2
+```
+
+The upstream generator uses Pachner moves, 2D gluing for missing types
+and deduplication. If it cannot reach the requested count it fails.
+Changing `n_moves`, `target_count` or `balance_seed` creates a new cohort.
+The serialized cohort under `<root>/mantra/v0.0.19/` can be reused for
+different features. Copy `processed/` and `splits/` to train offline, and
+keep the cohort file for future conversions. Verification runs during
+conversion only. `verify=-1` checks every selected complex against the
+Betti and 2-torsion labels.
+
+**Evaluation protocol.** Generate once with `balance_seed=42`. Vary
+`split_seed` for stratified 60/20/20 partitions and `seed` for training.
+The split unit is a balanced triangulation. The manifest records the type
+vocabulary, ordered sample IDs, type IDs, original source IDs and a digest
+of the triangulations. Distinct samples can share an original ancestor.
+In particular, the raw 3D release has only one source each for T³ and
+L(4,1). Inspect `shared_source_counts` before interpreting results. These
+splits measure generalization to held-out triangulations and cannot
+establish generalization to unseen augmentation families. Paired test
+subdivisions, when enabled, inherit the held-out samples in test order.
+
+No rare types are merged. Orientability is the top Betti number over
+the rationals for these closed connected manifolds. Equal counts per
+homeomorphism type give unequal binary counts, especially in 3D. Both
+tasks select checkpoints by balanced accuracy (mean class recall) and
+also log accuracy and macro F1. A smoke run with a reduced target count
+is for pipeline checks only.
+
+### Q2 paired subdivision evaluation
+
+For the fixed vertex targets, use `max_vertices=20` in 2D and
+`max_vertices=30` in 3D **during both preparation and training**.
+The cap filters original sources and constrains balancing. It creates a
+different cohort, split manifest and run directory. Omitting it retains
+the earlier uncapped protocol. A small 2D example follows.
+
+```sh
+cfg=configs/mantra2-balanced-homeomorphism.yaml
+uv run --no-sync python scripts/prepare_data.py "$cfg" target_count=32 max_vertices=20 verify=-1
+uv run --no-sync python scripts/train.py "$cfg" target_count=32 max_vertices=20 name=q2-smoke epochs=1 device=cpu channels=8
+uv run --no-sync python scripts/evaluate_subdivisions.py runs/q2-smoke/best.pt --controls
+```
+
+For benchmark runs, use the full target counts and normal training
+settings. Leave `subdivide_test=false` and evaluate once after model
+selection on the original validation split. The evaluator freezes
+`best.pt` and checks its balanced split fingerprint. Earlier checkpoints
+without a fingerprint are flagged with `split_verified=false`. Check their
+original manifest manually. For uncapped runs, use
+`--variants stellar75 stellar100 barycentric` or specify vertex targets
+above the original sizes. An unreachable target fails before inference.
+
+| Shift | 2D | 3D | Test parents |
+| --- | --- | --- | --- |
+| Exact vertex count | `v21` through `v24` | `v31` through `v34` | All |
+| Fraction of original facets split | `stellar75`, `stellar100` | Same | All |
+| All chains of faces | `barycentric` | Same | Up to 100 largest per homeomorphism type |
+
+Each stellar move replaces a facet by cones over its boundary. The
+75% count rounds to the nearest integer, ties to even. Larger targets
+extend the same per-parent random permutation, exhausting each generation
+before splitting children. Set `--subdivision-seed` separately from training
+and sampling seeds. Barycentric selection ranks by original vertex count,
+breaking ties by sample ID, including for orientability. Override the limit
+with `--bary-per-type`. The data API `Lefschetz.data.subdivisions.subdivision_shards`
+yields parent indices and local stores for other models. It rebuilds degree
+features and checks chain conditions and simplex counts. Both tasks share
+the geometry cache under `processed/subdivisions/`.
+
+The evaluator uses the checkpoint's MAP or sample settings by default.
+Use `--eval-mode sample --eval-copies 8` for probability averaging.
+Each view starts from the same evaluation seed. Keep batch sizes fixed
+for repeatability. Barycentric batches contain one parent. Use `--root`
+or `--device` to move evaluation to another host. Optional `--controls`
+fits two 100-tree random forests on the original training split, one on
+simplex counts through the top dimension and one on Euler characteristic.
+
+The default report is `subdivisions.json` beside the checkpoint. Use
+`--output` to keep separate reports. Each variant lists parent indices,
+counts, predictions, agreement, accuracy, macro F1 and balanced accuracy.
+The ID baseline for each variant uses exactly its own parents. A positive
+`drop_pp` is the loss in balanced accuracy in percentage points. Metrics
+other than `drop_pp` are fractions.
+
 ## One-sample training
 
 Use `estimator=rb` for the root-marginalized estimator. The existing YAML
