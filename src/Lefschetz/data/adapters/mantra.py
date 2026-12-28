@@ -14,6 +14,7 @@ from torch import Tensor
 from ...Homology import betti_numbers, torsion_counts
 from ...Lifting import barycentric_subdivision, simplicial_complex
 from ...MuLefschetzComplex import MuLefschetzComplex
+from .balanced import cohort
 from ..cache import atomic_path
 from ..splits import partition
 from ..storage import ComplexStore, Data, DatasetInfo, _map, _pack, _unpack_all
@@ -73,15 +74,23 @@ def convert(spec, root, workers, verify) -> Data:
     dim = int(spec.name[-1])
     task, features, version = spec.task, spec.features, spec.version
     min_class, split_seed = spec.min_class, spec.split_seed
-    raw = mantra_raw(dim, root, version)
-    classes: list[str] = []
-    if task == "orientability":
+    if spec.balanced:
+        raw, description = cohort(spec, root, dim)
+    else:
+        raw = mantra_raw(dim, root, version)
+
+    if task == "homeomorphism":
+        classes = description["classes"]
+        label = {name: i for i, name in enumerate(classes)}
+        y = torch.tensor([[label[e["name"]]] for e in raw], dtype=torch.long)
+        info = DatasetInfo(spec.name, dim, [], len(classes), "multiclass", "ce", "balanced_accuracy", True, classes)
+    elif task == "orientability":
         y = torch.tensor([[float(e["betti_numbers"][dim])] for e in raw])  # orientable iff beta_d = 1
         info = DatasetInfo(f"mantra-{dim}", dim, [], 1, "binary", "bce", "rocauc", True)
     elif task == "betti":
         y = torch.tensor([e["betti_numbers"] for e in raw], dtype=torch.float)
         info = DatasetInfo(f"mantra-{dim}", dim, [], dim + 1, "regression", "mse", "betti_accuracy", True)
-    else:
+    else:  # legacy name task
         counts = Counter(e["name"] for e in raw)
         classes = sorted(n for n, c in counts.items() if c >= min_class)
         if len(classes) < len(counts):
@@ -92,6 +101,8 @@ def convert(spec, root, workers, verify) -> Data:
     info.in_channels = [0 if features == "none" else 2] * (dim + 1)
     info.options = {"task": task, "features": features, "split_seed": split_seed, "version": version}
 
+    if spec.balanced:
+        info.options.update(spec.split_options(), cohort=description)
     complexes, x = _unpack_all(_map(_mantra_item, [(e["triangulation"], dim, features, False) for e in raw], workers))
     if verify:
         _verify_mantra(raw, complexes, verify, split_seed)

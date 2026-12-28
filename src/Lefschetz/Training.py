@@ -60,7 +60,8 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
                    "log_t1_entropy"}
     # Preserve checkpoint compatibility and run IDs for the original data protocol.
     for key, default in (("lifting", "auto"), ("split_protocol", "auto"), ("fold", 0),
-                         ("num_folds", 10), ("eval_seed", None), ("min_class", 50), ("version", "latest")):
+                         ("num_folds", 10), ("eval_seed", None), ("min_class", 50), ("version", "latest"),
+                         ("balanced", False), ("balance_seed", 42), ("target_count", None), ("n_moves", 30)):
         if settings.get(key, default) == default:
             operational.add(key)
     if settings.get("block_layout", "auto") == "auto":
@@ -89,7 +90,7 @@ class Config:
     dataset: str = "zinc"
     root: str = "data"
     max_ring: Optional[int] = None          # molecules; default per dataset (Datasets.RING_DEFAULTS)
-    task: Optional[str] = None              # MANTRA: orientability | betti | name
+    task: Optional[str] = None              # MANTRA: orientability | betti | name | homeomorphism
     features: str = "none"                  # MANTRA or TU vertex feature policy
     split_seed: int = 0                     # generated partitions only
     subdivide_test: bool = False            # MANTRA: also evaluate on the subdivided test set
@@ -100,6 +101,10 @@ class Config:
     min_class: int = dataclasses.field(default=50, kw_only=True)
     version: str = dataclasses.field(default="latest", kw_only=True)
     eval_seed: Optional[int] = dataclasses.field(default=None, kw_only=True)
+    balanced: bool = dataclasses.field(default=False, kw_only=True)
+    balance_seed: int = dataclasses.field(default=42, kw_only=True)
+    target_count: Optional[int] = dataclasses.field(default=None, kw_only=True)
+    n_moves: int = dataclasses.field(default=30, kw_only=True)
     # model
     channels: int = 64
     encoder_layers: int = 2
@@ -190,7 +195,9 @@ class Config:
         return DatasetSpec(self.dataset, lifting=self.lifting, max_ring=self.max_ring,
                            task=self.task, features=self.features, split_protocol=self.split_protocol,
                            split_seed=self.split_seed, fold=self.fold, num_folds=self.num_folds,
-                           min_class=self.min_class, version=self.version, subdivide_test=self.subdivide_test)
+                           min_class=self.min_class, version=self.version, subdivide_test=self.subdivide_test,
+                           balanced=self.balanced, balance_seed=self.balance_seed,
+                           target_count=self.target_count, n_moves=self.n_moves)
 
     def replace(self, **changes) -> Config:
         unknown = set(changes) - {f.name for f in dataclasses.fields(self)}
@@ -276,6 +283,14 @@ def metrics(score: np.ndarray, y: np.ndarray, info: DatasetInfo) -> dict[str, fl
         out["metric"] = float(np.mean(values)) if values else float("nan")
         if info.task == "binary":
             out["accuracy"] = float(((score > 0.5) == (y > 0.5)).mean())
+    elif info.metric == "balanced_accuracy":
+        from sklearn.metrics import balanced_accuracy_score, f1_score
+
+        truth = y.reshape(-1)
+        pred = (score.reshape(-1) > 0.5).astype(int) if info.task == "binary" else score.argmax(1)
+        out["metric"] = float(balanced_accuracy_score(truth, pred))
+        out["accuracy"] = float((truth == pred).mean())
+        out["macro_f1"] = float(f1_score(truth, pred, average="macro", zero_division=0))
     elif info.metric == "accuracy":
         out["metric"] = float((score.argmax(1) == y.reshape(-1)).mean())
         try:

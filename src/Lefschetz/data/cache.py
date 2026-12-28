@@ -35,7 +35,10 @@ def _digest(options: dict) -> str:
 
 def _store_path(root, spec) -> Path:
     """Keep v1 filenames for unchanged data. Split-dependent test variants need their own store."""
-    if spec.lifting == "ring":
+    if spec.balanced:
+        tag = "balanced-" + _digest(dict(spec.split_options(), features=spec.features,
+                                         subdivide_test=spec.subdivide_test))
+    elif spec.lifting == "ring":
         tag = f"max_ring={spec.max_ring}"
     elif spec.lifting == "simplicial" and spec.split_protocol == "stratified":
         fields = ("features", "min_class", "split_seed", "subdivide_test", "task", "version")
@@ -45,7 +48,9 @@ def _store_path(root, spec) -> Path:
         if spec.features != "none":
             tag += f"-features={spec.features}"
     else:
-        tag = _digest(asdict(spec))
+        # Keep the pre-balancing key for existing subdivided k-fold/predefined caches.
+        tag = _digest({k: v for k, v in asdict(spec).items()
+                       if k not in {"balanced", "target_count", "balance_seed", "n_moves"}})
     return Path(root, "processed", f"{spec.name}-{tag}-v{CONVERTER_VERSION}.pt")
 
 
@@ -91,6 +96,16 @@ def _manifest(root, spec, data: Data):
     record = {"schema": 1, "dataset": spec.split_options(), "size": size,
               "targets_sha256": hashlib.sha256(y[:size].contiguous().numpy().tobytes()).hexdigest(),
               "splits": {key: ids.tolist() for key, ids in splits.items()}}
+    if spec.balanced:
+        cohort = data.info.options["cohort"]
+        parents = cohort["source_ids"]
+        if len(parents) != size or len(cohort["ids"]) != size:
+            raise ValueError("MANTRA provenance length mismatch")
+        sources = {key: {parents[i] for i in ids.tolist()} for key, ids in splits.items()}
+        overlap = {a + "_" + b: len(sources[a] & sources[b])
+                   for a, b in (("train", "val"), ("train", "test"), ("val", "test"))}
+        record.update(cohort=cohort, type_ids=y[:size, 0].tolist(), shared_source_counts=overlap)
+        data.info.options["shared_source_counts"] = overlap
     path = manifest_path(root, spec)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)

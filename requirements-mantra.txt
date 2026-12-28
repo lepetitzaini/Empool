@@ -1,0 +1,2 @@
+# Only needed to construct balanced cohorts. Install on top of the synced Empool environment.
+mantra-dataset @ https://github.com/aidos-lab/mantra/archive/34d90949f60b069de6b4bfda2dc003d9b0ece274.zip#sha256=987b14a3379ece0d3fc464c040492779ce4d6e49dec4083d92745d853a0c3bba

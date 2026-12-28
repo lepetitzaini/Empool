@@ -19,11 +19,16 @@ def main(argv: list[str]) -> None:
     paths = [a for a in argv if "=" not in a]
     extra = dict(a.split("=", 1) for a in argv if "=" in a)
     workers = int(extra.pop("workers", 0))
+    verify = int(extra.pop("verify", 1000))
     for path in paths:
         cfg = Config.from_file(path, [f"{k}={v}" for k, v in extra.items()])
         start = time.time()
         spec = cfg.dataset_spec()
-        data = load_spec(spec, cfg.root, workers=workers)
+        data = load_spec(spec, cfg.root, workers=workers, verify=verify)
+        if spec.balanced:
+            opts = data.info.options
+            print(f"{len(opts['cohort']['classes'])} types x {spec.target_count} examples, "
+                  f"shared original source counts {opts['shared_source_counts']}")
         print(f"{spec.lifting} / {spec.split_protocol} -> {manifest_path(cfg.root, spec)}")
         print(f"{path}: {data!r} ({time.time() - start:.0f}s)")
 

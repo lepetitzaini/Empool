@@ -3,6 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .adapters import balanced as balanced_mantra
 from .adapters import mantra, molecular, tu
 
 
@@ -44,6 +45,10 @@ class DatasetSpec:
     subdivide_test: bool = False
     min_class: int = 50
     version: str = "latest"
+    balanced: bool = False
+    balance_seed: int = 42
+    target_count: int | None = None
+    n_moves: int = 30
 
     def __post_init__(self):
         object.__setattr__(self, "name", self.name.lower())
@@ -76,6 +81,23 @@ class DatasetSpec:
                 raise ValueError("published splits require num_folds=10, fold in 0..9 and split_seed=0")
         elif self.fold != 0 or self.num_folds != 10:
             raise ValueError("fold and num_folds require stratified_kfold")
+        if type(self.balanced) is not bool:
+            raise ValueError("balanced must be a boolean")
+        if self.balanced:
+            if not self.name.startswith("mantra-") or self.task not in ("name", "homeomorphism", "orientability"):
+                raise ValueError("balanced MANTRA requires task=homeomorphism or orientability")
+            if self.task == "name":
+                object.__setattr__(self, "task", "homeomorphism")
+            if self.version not in ("latest", balanced_mantra.VERSION) or self.min_class != 50:
+                raise ValueError("balanced MANTRA is version-pinned and does not merge rare classes")
+            object.__setattr__(self, "version", balanced_mantra.VERSION)
+            if self.target_count is None:
+                object.__setattr__(self, "target_count", 2500 if self.name == "mantra-2" else 5000)
+            for key, minimum in (("balance_seed", 0), ("target_count", 5), ("n_moves", 1)):
+                if type(getattr(self, key)) is not int or getattr(self, key) < minimum:
+                    raise ValueError(f"{key} must be an integer >= {minimum}")
+        elif self.target_count is not None or self.n_moves != 30 or self.balance_seed != 42:
+            raise ValueError("target_count, n_moves and balance_seed require balanced MANTRA")
         if self.name in tu.SOURCES:
             choices = tu.SOURCES[self.name].features
             if self.features == "none":  # legacy default for unspecified features
@@ -85,7 +107,7 @@ class DatasetSpec:
             if self.task is not None or self.subdivide_test or self.min_class != 50 or self.version != "latest":
                 raise ValueError("MANTRA options do not apply to TU datasets")
         elif self.name.startswith("mantra-"):
-            if self.task not in ("orientability", "betti", "name"):
+            if not self.balanced and self.task not in ("orientability", "betti", "name"):
                 raise ValueError("MANTRA needs task = 'orientability', 'betti' or 'name'")
             if self.features not in ("none", "degree"):
                 raise ValueError(f"unknown MANTRA features {self.features!r}")
@@ -102,6 +124,9 @@ class DatasetSpec:
             result.update(task=self.task, version=self.version)
             if self.task == "name":
                 result["min_class"] = self.min_class
+        if self.balanced:
+            result.update(task="homeomorphism", balanced=True, balance_seed=self.balance_seed,
+                          target_count=self.target_count, n_moves=self.n_moves, balancer=balanced_mantra.REVISION)
         if self.split_protocol.startswith("stratified"):
             result["split_seed"] = self.split_seed
         if self.split_protocol == "published":

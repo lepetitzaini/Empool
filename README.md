@@ -150,6 +150,61 @@ The generated protocol rotates the validation fold. It has different
 training and validation sizes from the published protocol. A single
 `stratified` 60/20/20 split and local `predefined` indices are also supported.
 
+### Q2 balanced MANTRA
+
+The four `configs/mantra{2,3}-balanced-*.yaml` pilots use native simplicial
+complexes with a learned constant per dimension. The primary task is
+`homeomorphism`. The secondary task, `orientability`, reuses the exact same
+examples and indices. Legacy MANTRA configs retain their original labels,
+metrics and caches.
+
+| Dimension | Types | Target per type | Total target |
+| --- | ---: | ---: | ---: |
+| 2 | 22 | 2,500 | 55,000 |
+| 3 | 9 | 5,000 | 45,000 |
+
+Preparation uses the [pinned MANTRA balancer](https://github.com/aidos-lab/mantra/tree/34d90949f60b069de6b4bfda2dc003d9b0ece274)
+and checks the v0.0.19 release archives. The PyPI wheel with the same
+version lacks this module. After syncing the Empool environment, install
+the pinned code for preparation only. Its balancing routines use NetworkX,
+which Empool already installs. Keep `--no-sync` when using this extra code.
+
+```sh
+uv pip install --no-deps -r requirements-mantra.txt
+# Small end-to-end check on the real release
+uv run --no-sync python scripts/prepare_data.py configs/mantra?-balanced-*.yaml target_count=32 verify=-1
+uv run --no-sync python scripts/gpu_check.py configs/mantra3-balanced-homeomorphism.yaml target_count=32 steps=1 device=cpu
+# Full targets, once, on a host with internet and enough CPU memory
+uv run --no-sync python scripts/prepare_data.py configs/mantra?-balanced-*.yaml workers=2
+```
+
+The upstream generator uses Pachner moves, 2D gluing for missing types
+and deduplication. If it cannot reach the requested count it fails.
+Changing `n_moves`, `target_count` or `balance_seed` creates a new cohort.
+The serialized cohort under `<root>/mantra/v0.0.19/` can be reused for
+different features. Copy `processed/` and `splits/` to train offline, and
+keep the cohort file for future conversions. Verification runs during
+conversion only. `verify=-1` checks every selected complex against the
+Betti and 2-torsion labels.
+
+**Evaluation protocol.** Generate once with `balance_seed=42`. Vary
+`split_seed` for stratified 60/20/20 partitions and `seed` for training.
+The split unit is a balanced triangulation. The manifest records the type
+vocabulary, ordered sample IDs, type IDs, original source IDs and a digest
+of the triangulations. Distinct samples can share an original ancestor.
+In particular, the raw 3D release has only one source each for T³ and
+L(4,1). Inspect `shared_source_counts` before interpreting results. These
+splits measure generalization to held-out triangulations and cannot
+establish generalization to unseen augmentation families. Paired test
+subdivisions, when enabled, inherit the held-out samples in test order.
+
+No rare types are merged. Orientability is the top Betti number over
+the rationals for these closed connected manifolds. Equal counts per
+homeomorphism type give unequal binary counts, especially in 3D. Both
+tasks select checkpoints by balanced accuracy (mean class recall) and
+also log accuracy and macro F1. A smoke run with a reduced target count
+is for pipeline checks only.
+
 ## One-sample training
 
 Use `estimator=rb` for the root-marginalized estimator. The existing YAML

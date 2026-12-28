@@ -17,7 +17,7 @@ class DatasetInfo:
 
     in_channels: CellEmbedding spec per dimension (0, a float width, or vocabulary sizes).
     task: "regression", "binary", "multilabel" or "multiclass".
-    loss: "l1", "mse", "bce" or "ce".  metric: "mae", "rocauc", "ap", "accuracy" or "betti_accuracy".
+    loss: "l1", "mse", "bce" or "ce".  metric: "mae", "rocauc", "ap", "accuracy", "balanced_accuracy" or "betti_accuracy".
     """
 
     name: str

@@ -1,0 +1,25 @@
+# Q2. The two tasks share example IDs, class-stratified folds and native inputs.
+dataset: mantra-3
+task: orientability
+lifting: simplicial
+features: none
+balanced: true
+version: v0.0.19
+target_count: 5000
+balance_seed: 42
+n_moves: 30
+split_protocol: stratified
+split_seed: 0
+subdivide_test: false
+# Initial pilot settings. Tune on the original validation split.
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: sum
+feature_pooling: full
+message_passing: flow
+estimator: rb
+batch_size: 8
+eval_batch_size: 8
+epochs: 100
