@@ -24,7 +24,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from Lefschetz.data import load_spec, loader  # noqa: E402
 from Lefschetz.Model import TrainabilityCheck, check_deterministic, count_parameters  # noqa: E402
-from Lefschetz.Training import Config, Stats, build_model, resolve_device, train_step  # noqa: E402
+from Lefschetz.Training import (Config, Stats, build_model, build_optimizer, direct_step_parameters,
+                                optimization_step, resolve_device)  # noqa: E402
 
 
 def main(argv: list[str]) -> None:
@@ -54,18 +55,17 @@ def main(argv: list[str]) -> None:
     # 2. guards
     val = next(iter(loader(data, "val", cfg.eval_batch_size))).to(device)
     check_deterministic(model, val.complex, val.x)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-    check = TrainabilityCheck(model, opt, steps=min(steps, len(batches)))
+    opt = build_optimizer(cfg, model)
+    check = TrainabilityCheck(model, opt, steps=min(steps, len(batches)),
+                              direct_step_parameters=direct_step_parameters(cfg, model))
+    guard_stats = Stats()
     model.train()
     for b in batches[:check.steps]:
         b = b.to(device, non_blocking=True)
-        s = train_step(model, b, cfg, info, Stats())
-        opt.zero_grad(set_to_none=True)
-        s.backward()
-        check.before_step()
-        opt.step()
-        check.after_step()
+        optimization_step(model, b, cfg, info, guard_stats, opt, check=check)
     print(f"guards: deterministic eval and {check.steps} checked training steps: ok")
+    if cfg.scorer_optimizer == "natural":
+        print("natural-gradient diagnostics:", {k: v for k, v in guard_stats.mean().items() if k.startswith("ng_")})
 
     # 3. precision of the first pooling layer's probabilities, same MAP matchings
     if model.one_sample is not None:
@@ -104,10 +104,7 @@ def main(argv: list[str]) -> None:
                     if cuda:
                         torch.cuda.synchronize(device)
                     t = time.perf_counter()
-                    s = train_step(model, b, run, info, Stats())
-                    opt.zero_grad(set_to_none=True)
-                    s.backward()
-                    opt.step()
+                    optimization_step(model, b, run, info, Stats(), opt)
                     if cuda:
                         torch.cuda.synchronize(device)
                     times.append(time.perf_counter() - t)

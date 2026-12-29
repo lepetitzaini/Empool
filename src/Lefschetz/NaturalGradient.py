@@ -25,6 +25,7 @@ import torch
 from torch import Tensor
 
 from .ScoreReplay import ScoreReplay
+from .NGProfiling import StageProfiler, timed
 
 
 @dataclass(frozen=True)
@@ -171,20 +172,34 @@ class ProjectedFisherOperator:
     """
 
     @torch.no_grad()
-    def __init__(self, replay: ScoreReplay, options: NaturalGradientOptions = NaturalGradientOptions()) -> None:
+    def __init__(self, replay: ScoreReplay, options: NaturalGradientOptions = NaturalGradientOptions(), *,
+                 profiler: StageProfiler | None = None) -> None:
         self.replay = replay
+        self.profiler = profiler
         self.options = options
         self.params = replay.parameters()
         self.observed = replay.observed_scores()
         self.layout = _ParameterVector(self.params, self.observed.device, options.solver_dtype)
         if not self.layout.size or not replay.size or replay.num_graphs < 1:
             raise ValueError("cannot build a Fisher pullback for an empty scorer/replay")
-        base, self._pullback = torch.func.vjp(replay.scores, self.params)
-        self.base_scores = base.detach()
-        self.metrics = replay.fisher_metrics(mode=options.fisher_mode,
-                                             factorization=options.fisher_factorization,
-                                             dtype=options.fisher_dtype)
+        with timed(profiler, "vjp_setup"):
+            base, self._pullback = torch.func.vjp(replay.scores, self.params)
+            self.base_scores = base.detach()
+        with timed(profiler, "fisher_build"):
+            self.metrics = replay.fisher_metrics(mode=options.fisher_mode,
+                                                 factorization=options.fisher_factorization,
+                                                 dtype=options.fisher_dtype)
         self.fisher_fallbacks = sum(metric.fallback_count for metric in self.metrics)
+        if profiler is not None:
+            buckets = [bucket for metric in self.metrics for bucket in metric.buckets]
+            tensors = [t for bucket in buckets for t in
+                       (bucket.score_index, bucket.valid, bucket.marginals, bucket.diagonal, bucket.coupling)
+                       if t is not None]
+            profiler.observe("score_coordinates", replay.size)
+            profiler.observe("parameter_coordinates", self.layout.size)
+            profiler.observe("fisher_storage_bytes", sum(t.numel() * t.element_size() for t in tensors))
+            profiler.observe("fisher_blocks", sum(bucket.valid.shape[0] for bucket in buckets))
+            profiler.observe("max_padded_score_width", max((bucket.valid.shape[1] for bucket in buckets), default=0))
 
     def pack(self, values: Mapping[str, Tensor | None], *, allow_missing: bool = False) -> Tensor:
         return self.layout.pack(values, allow_missing=allow_missing)
@@ -219,8 +234,13 @@ class ProjectedFisherOperator:
 
     @torch.no_grad()
     def matvec(self, direction: Tensor) -> Tensor:
-        return (self.vjp(self.score_action(self.jvp(direction))) / self.replay.num_graphs
-                + self.options.parameter_damping * direction)
+        with timed(self.profiler, "cg.jvp"):
+            tangent = self.jvp(direction)
+        with timed(self.profiler, "cg.fisher_action"):
+            weighted = self.score_action(tangent)
+        with timed(self.profiler, "cg.vjp"):
+            return (self.vjp(weighted) / self.replay.num_graphs
+                    + self.options.parameter_damping * direction)
 
 
 @dataclass(frozen=True)
@@ -245,7 +265,8 @@ class NaturalGradientResult:
 
 @torch.no_grad()
 def solve_natural_gradient(replay: ScoreReplay, gradients: Mapping[str, Tensor | None],
-                           options: NaturalGradientOptions = NaturalGradientOptions()) -> NaturalGradientResult:
+                           options: NaturalGradientOptions = NaturalGradientOptions(), *,
+                           profiler: StageProfiler | None = None) -> NaturalGradientResult:
     """Return a safeguarded scorer increment for a mean-loss gradient mapping.
 
     Missing/None entries are zero (e.g. an empty rank). A zero RHS avoids
@@ -281,12 +302,13 @@ def solve_natural_gradient(replay: ScoreReplay, gradients: Mapping[str, Tensor |
     if not bool(torch.isfinite(observed).all()):
         return skip("nonfinite_scores")
 
-    op = ProjectedFisherOperator(replay, options)
+    op = ProjectedFisherOperator(replay, options, profiler=profiler)
     stats = {"fisher_fallbacks": op.fisher_fallbacks}
     if not torch.allclose(op.base_scores, op.observed, atol=1e-6, rtol=1e-5):
         return skip("replay_mismatch", **stats)
-    result = conjugate_gradient(op.matvec, -options.step_size * gradient,
-                                iterations=options.cg_iterations, rtol=options.cg_rtol)
+    with timed(profiler, "cg"):
+        result = conjugate_gradient(op.matvec, -options.step_size * gradient,
+                                    iterations=options.cg_iterations, rtol=options.cg_rtol)
     n_iter, residual, failed = torch.stack((
         result.iterations.to(torch.float64), result.relative_residual.to(torch.float64),
         result.breakdown.to(torch.float64),
@@ -296,18 +318,20 @@ def solve_natural_gradient(replay: ScoreReplay, gradients: Mapping[str, Tensor |
         return skip("cg_breakdown", **stats)
     direction = result.solution
     # Very small steps may round to zero in the scorer's parameter dtype.
-    linear_max = float(op.project(op.jvp(direction)).abs().amax())
+    with timed(profiler, "guard.linearized"):
+        linear_max = float(op.project(op.jvp(direction)).abs().amax())
     if not math.isfinite(linear_max):
         return skip("nonfinite_direction", **stats)
     scale = min(1.0, options.score_cap / linear_max) if linear_max > 0 else 1.0
     for backtracks in range(options.max_backtracks + 1):
-        delta = layout.unpack(direction * scale)
-        trial = {name: params[name] + update for name, update in delta.items()}
-        trial_scores = replay.scores(trial)
-        actual = op.project((trial_scores - op.base_scores).to(options.solver_dtype)).abs().amax()
-        finite = torch.stack([torch.isfinite(t).all() for t in trial.values()]).all()
-        actual = torch.where(finite & torch.isfinite(trial_scores).all(), actual, float("inf"))
-        actual_max = float(actual)
+        with timed(profiler, "guard.trial"):
+            delta = layout.unpack(direction * scale)
+            trial = {name: params[name] + update for name, update in delta.items()}
+            trial_scores = replay.scores(trial)
+            actual = op.project((trial_scores - op.base_scores).to(options.solver_dtype)).abs().amax()
+            finite = torch.stack([torch.isfinite(t).all() for t in trial.values()]).all()
+            actual = torch.where(finite & torch.isfinite(trial_scores).all(), actual, float("inf"))
+            actual_max = float(actual)
         if math.isfinite(actual_max) and actual_max <= options.score_cap:
             return NaturalGradientResult(delta, "accepted", grad_norm, step_scale=scale,
                                          linearized_score_change=linear_max * scale,

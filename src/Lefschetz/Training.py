@@ -13,7 +13,11 @@ Evaluation takes the MAP matching (eval_mode="map") or averages eval_copies samp
 
 Unbiasedness of T1 needs each graph's loss to depend on its own draws only: the model has no batch
 statistics after pooling, the advantages are not normalised, and the regularisers are folded into
-the advantage (rloo_loss). Gradient clipping (clip) rescales the whole update; it is off by default.
+the advantage (rloo_loss). Gradient clipping (clip) rescales the ordinary Adam gradients; it is off
+by default. With scorer_optimizer="natural", only the non-scorer Adam parameters are clipped and
+weight-decayed. The learned scorers use a direct, safeguarded projected natural-gradient increment,
+on the same rb/mc surrogate gradient and sampled history. The scorer's initial step size follows
+the multiplier of the ordinary learning-rate schedule; it has no Adam moments.
 
 Data loading runs in the main process by default (num_workers=0): a batch is a few vectorised
 gathers (under a millisecond for 128 molecules), and worker processes would only add start-up cost;
@@ -50,10 +54,13 @@ from .MatchingSampler import MatchingSample, ProbabilityRequest
 from .FeaturePooling import PoolingMode, check_feature_pooling
 from .FlowMP import MessagePassing, check_message_passing
 from .Model import EmpoolNet, TrainabilityCheck, check_deterministic, count_parameters
+from .NaturalGradient import NaturalGradientOptions, NaturalGradientResult, solve_natural_gradient
+from .NGProfiling import StageProfiler, timed
 from .PairingGraph import PairingRule, canonical_rule
 from .OneSample import one_sample_loss
 from .RLOO import rloo_loss
 from .Scorer import check_margin
+from .ScoreReplay import ScoreReplay
 
 
 def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -78,6 +85,11 @@ def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     for key, default in (("first_check", 4), ("compact_threshold", 0.5), ("message_passing", "cellular")):
         if settings.get(key, default) == default:
             operational.add(key)
+    # The default Adam experiment is bit-for-bit hash/checkpoint compatible with
+    # older configs. NG settings are meaningful only for natural scorer updates.
+    if settings.get("scorer_optimizer", "adam") == "adam":
+        operational.add("scorer_optimizer")
+        operational.update("ng_" + f.name for f in dataclasses.fields(NaturalGradientOptions))
     experiment = {k: v for k, v in settings.items() if k not in operational}
     # Existing run directories hash the integer ablation under its old name.
     if experiment.get("rule") == "kappa":
@@ -170,6 +182,20 @@ class Config:
     feature_pooling: PoolingMode = "legacy"
     relevance_dim: int = 16
 
+    # Scorer optimisation (the rest of the network always uses Adam).
+    scorer_optimizer: str = "adam"          # adam | natural
+    ng_step_size: float = 0.25               # initial direct NG step; follows Adam LR multiplier
+    ng_score_damping: float = 1e-3
+    ng_parameter_damping: float = 1e-3
+    ng_cg_iterations: int = 8
+    ng_cg_rtol: float = 1e-10
+    ng_score_cap: float = 2.0
+    ng_max_backtracks: int = 32
+    ng_fisher_mode: str = "full"             # full | diagonal
+    ng_fisher_factorization: str = "cholesky"  # cholesky | qr (reference)
+    ng_fisher_dtype: str = "float64"
+    ng_solver_dtype: str = "float64"
+
     def __post_init__(self) -> None:
         self.rule = canonical_rule(self.rule)
         check_message_passing(self.message_passing, self.rule, self.pools, self.block_layers)
@@ -189,6 +215,23 @@ class Config:
         check_margin(self.min_margin, self.gap, self.merge, self.score_mode)
         if self.score_mode not in ("coupled", "independent"):
             raise ValueError(f"unknown score_mode {self.score_mode!r}")
+        if self.scorer_optimizer not in ("adam", "natural"):
+            raise ValueError(f"unknown scorer_optimizer {self.scorer_optimizer!r}")
+        if self.scorer_optimizer == "natural":
+            if (self.estimator not in ("rb", "mc") or not self.pooling
+                    or self.pools < 1 or not self.learn_scores):
+                raise ValueError("natural scorer optimisation requires rb or mc and active learned pooling")
+            if not math.isfinite(self.lr) or self.lr <= 0:
+                raise ValueError("natural scorer optimisation requires a positive Adam base lr")
+            self.natural_gradient_options()  # validate before loading data or starting a run
+
+    def natural_gradient_options(self) -> NaturalGradientOptions:
+        values = {f.name: getattr(self, "ng_" + f.name) for f in dataclasses.fields(NaturalGradientOptions)}
+        for name in ("fisher_dtype", "solver_dtype"):
+            if values[name] not in ("float32", "float64"):
+                raise ValueError(f"ng_{name} must be float32 or float64")
+            values[name] = getattr(torch, values[name])
+        return NaturalGradientOptions(**values)
 
     def run_name(self) -> str:
         if self.name:
@@ -247,6 +290,22 @@ def build_model(cfg: Config, info: DatasetInfo) -> EmpoolNet:
         pooling=cfg.pooling, score_mode=cfg.score_mode, block_layout=cfg.block_layout,
         first_check=cfg.first_check, compact_threshold=cfg.compact_threshold,
     )
+
+
+def direct_step_parameters(cfg: Config, model: EmpoolNet) -> tuple[Tensor, ...]:
+    """Parameters updated by direct NG increments (never by the Adam optimiser)."""
+    if cfg.scorer_optimizer != "natural":
+        return ()
+    return tuple(p for pool in model.pools for p in pool.scorer.parameters() if p.requires_grad)
+
+
+def build_optimizer(cfg: Config, model: EmpoolNet) -> torch.optim.Adam:
+    """Adam for all trainable parameters in legacy mode; only non-scorers in NG mode."""
+    direct = {id(p) for p in direct_step_parameters(cfg, model)}
+    params = [p for p in model.parameters() if p.requires_grad and id(p) not in direct]
+    if not params:
+        raise ValueError("no trainable parameters for Adam")
+    return torch.optim.Adam(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
 
 
 def per_graph_loss(pred: Tensor, y: Tensor, loss: str) -> Tensor:
@@ -340,6 +399,7 @@ class Stats:
     def __init__(self) -> None:
         self.sums: dict[str, Any] = {}
         self.counts: dict[str, int] = {}
+        self.maxima: dict[str, float] = {}
 
     def add(self, key: str, value, count: int = 1) -> None:
         value = value.detach() if isinstance(value, Tensor) else value
@@ -358,12 +418,20 @@ class Stats:
                         self.counts[key] = self.counts.get(key, 0) + denom
             previous = sizes
 
+    def add_max(self, key: str, value: float) -> None:
+        self.maxima[key] = max(value, self.maxima.get(key, value))
+
     def mean(self) -> dict[str, float]:
-        return {k: float(v) / self.counts[k] for k, v in self.sums.items()}
+        return {**{k: float(v) / self.counts[k] for k, v in self.sums.items()}, **self.maxima}
 
 
-def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, stats: Stats) -> Tensor:
-    """The tensor to backpropagate for one batch (already on the device); logs into stats."""
+def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, stats: Stats, *,
+               score_replays: list[ScoreReplay | None] | None = None) -> Tensor:
+    """The mean surrogate for one batch. Optionally retain fixed-history scorer replays.
+
+    Passing a replay sink does not change the objective or sampling. Kept separate
+    from optimization_step so existing tests and diagnostics can inspect gradients.
+    """
     cx, B = batch.complex, batch.complex.num_graphs
     rloo = model.needs_rloo
     copies = model.training_copies(cfg.copies)
@@ -373,7 +441,10 @@ def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, s
     request: ProbabilityRequest = model.one_sample if model.needs_one_sample else rloo or has_regularizers
     if rloo and not has_regularizers and all(p.gate == "none" for p in model.pools):
         request = "rloo_entropy" if cfg.log_t1_entropy else "rloo"
-    out = model(cx, batch.x, copies=copies, require_probabilities=request)
+    out = model(cx, batch.x, copies=copies, require_probabilities=request,
+                capture_replay=score_replays is not None)
+    if score_replays is not None:
+        score_replays.extend(sample.score_replay for sample in out.samples)
     y = batch.y if copies == 1 else batch.y.repeat(copies, 1)
     loss = per_graph_loss(out.prediction, y, info.loss)
     if model.needs_one_sample:
@@ -393,6 +464,129 @@ def train_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, s
     stats.add("copies", copies, B)
     stats.add_retention(cx.num_cells, out.sizes, copies)
     return surrogate
+
+
+_NG_STATUSES = ("accepted", "zero_gradient", "empty_replay", "zero_step_size", "nonfinite_gradient",
+                "nonfinite_scores", "replay_mismatch", "cg_breakdown", "nonfinite_direction", "cap_rejected")
+
+
+def _log_ng(stats: Stats, stage: int, result: NaturalGradientResult) -> None:
+    """Per-step averages and epoch maxima, per pooling stage. Never emit NaN/Inf JSON."""
+    prefix = f"ng_b{stage}"
+    values = {
+        "gradient_norm": result.gradient_norm,
+        "cg_iterations": result.cg_iterations,
+        "relative_residual": result.relative_residual,
+        "step_scale": result.step_scale,
+        "linearized_score_change": result.linearized_score_change,
+        "actual_score_change": result.actual_score_change,
+        "backtracks": result.backtracks,
+        "fisher_fallbacks": result.fisher_fallbacks,
+        "guarded": float(result.accepted and result.step_scale < 1.0),
+    }
+    for key, value in values.items():
+        if math.isfinite(value):
+            stats.add(f"{prefix}_{key}", value)
+    stats.add_max(f"{prefix}_actual_score_change_max", result.actual_score_change)
+    for status in _NG_STATUSES:
+        stats.add(f"{prefix}_{status}", float(result.status == status))
+
+
+@torch.no_grad()
+def _natural_updates(model: EmpoolNet, replays: Sequence[ScoreReplay | None],
+                     options: NaturalGradientOptions, stats: Stats,
+                     profiler: StageProfiler | None = None) -> list[tuple[Tensor, Tensor]]:
+    """Solve every scorer from the same pre-update history; do not mutate any parameter."""
+    if len(replays) != len(model.pools):
+        raise RuntimeError("expected one replay slot per pooling layer")
+    updates = []
+    for stage, (pool, replay) in enumerate(zip(model.pools, replays), start=1):
+        params = {name: p for name, p in pool.scorer.named_parameters() if p.requires_grad}
+        if not params:
+            continue
+        if replay is None or replay.scorer is not pool.scorer or params.keys() != replay.parameters().keys():
+            raise RuntimeError(f"missing or mismatched score replay for pool {stage}")
+        # These grads come from the existing batch-mean rb/mc loss. Do not
+        # divide them by B again, apply Adam, or clip them in parameter space.
+        grads = {name: p.grad for name, p in params.items()}
+        if profiler is None:
+            result = solve_natural_gradient(replay, grads, options)
+        else:
+            scope = profiler.scoped(f"ng.b{stage}")
+            with scope.region("total"):
+                result = solve_natural_gradient(replay, grads, options, profiler=scope)
+        _log_ng(stats, stage, result)
+        if result.accepted:
+            updates.extend((p, result.delta[name]) for name, p in params.items())
+    return updates
+
+
+def optimization_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, stats: Stats,
+                      optimizer: torch.optim.Optimizer, *, check: TrainabilityCheck | None = None,
+                      validate_gradients: bool = False, profiler: StageProfiler | None = None) -> Tensor:
+    """One complete training update, shared by fit and GPU/dataset smoke checks.
+
+    Natural scorers are outside Adam. Clear ALL model gradients in that mode,
+    draw once, backpropagate the unchanged surrogate, solve all replays before
+    either update path mutates parameters, then apply the Adam step and direct
+    increments. The scorer step size follows Adam's current/base LR ratio,
+    including warmup/plateau/cosine and resumed scheduler state.
+    """
+    with timed(profiler, "train.total"):
+        natural = cfg.scorer_optimizer == "natural"
+        if natural:
+            direct = {id(p) for p in direct_step_parameters(cfg, model)}
+            adam_params = [p for group in optimizer.param_groups for p in group["params"]]
+            adam = {id(p) for p in adam_params}
+            trainable = {id(p) for p in model.parameters() if p.requires_grad}
+            if not direct or adam & direct or adam != trainable - direct or len(adam) != len(adam_params):
+                raise ValueError("natural scorer parameters must be excluded from Adam, with all other trainable parameters included")
+            if not model.needs_one_sample:
+                raise ValueError("natural scorer optimisation requires the single-trajectory rb/mc model")
+            replays: list[ScoreReplay | None] | None = []
+        else:
+            replays = None
+
+        with timed(profiler, "train.forward"):
+            surrogate = train_step(model, batch, cfg, info, stats, score_replays=replays)
+        if validate_gradients and not bool(torch.isfinite(surrogate)):
+            raise ValueError("nonfinite training loss")
+        if natural:
+            model.zero_grad(set_to_none=True)  # Adam.zero_grad would miss every direct scorer
+        else:
+            optimizer.zero_grad(set_to_none=True)
+        with timed(profiler, "train.backward"):
+            surrogate.backward()
+        if check is not None:
+            check.before_step()
+        if validate_gradients:
+            grads = [p.grad for p in model.parameters() if p.grad is not None]
+            norm = torch.nn.utils.get_total_norm(grads, error_if_nonfinite=True)
+            if not bool(norm > 0):
+                raise ValueError("all training gradients are zero or missing")
+            stats.add("gradient_norm", norm)
+
+        updates = []
+        if natural:
+            options = cfg.natural_gradient_options()
+            options = dataclasses.replace(options, step_size=options.step_size * optimizer.param_groups[0]["lr"] / cfg.lr)
+            stats.add("ng_step_size", options.step_size)
+            with timed(profiler, "train.ng"):
+                updates = _natural_updates(model, replays, options, stats, profiler)
+            if cfg.clip:
+                torch.nn.utils.clip_grad_norm_(adam_params, cfg.clip)
+        elif cfg.clip:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
+
+        with timed(profiler, "train.adam"):
+            optimizer.step()
+        if natural:
+            with timed(profiler, "train.direct_add"), torch.no_grad():
+                for p, delta in updates:
+                    p.add_(delta)
+        if check is not None:
+            check.after_step()
+        return surrogate.detach()
 
 
 @torch.no_grad()
@@ -477,8 +671,7 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
         if missing:
             log(f"Resuming legacy checkpoint without {missing}. Verify the original inputs.")
     model = build_model(cfg, info).to(device)
-    optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg.lr,
-                                 weight_decay=cfg.weight_decay)
+    optimizer = build_optimizer(cfg, model)
     scheduler = _scheduler(cfg, optimizer, info)
     pin = device.type == "cuda"
     train = loader(data, "train", cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, pin_memory=pin,
@@ -504,6 +697,10 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     else:
         log(f"{run_dir}: {data!r}")
         log(f"model: {count_parameters(model):,} trainable parameters on {device}")
+        if cfg.scorer_optimizer == "natural":
+            n_direct = sum(p.numel() for p in direct_step_parameters(cfg, model))
+            log(f"scorer optimiser: projected NG (CG{cfg.ng_cg_iterations}), {n_direct:,} direct parameters, "
+                f"initial step {cfg.ng_step_size:g}, score cap {cfg.ng_score_cap:g}")
     state.update(split_sha256=data.split_sha256, preprocessing_sha256=digest)
     if not cfg.resume or not config_file.is_file() or state["epoch"] == 0:
         tmp = config_file.with_suffix(".json.tmp")
@@ -512,7 +709,9 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     if state["stopped"] or state["epoch"] >= cfg.epochs:  # finished; raise epochs to train further
         return _finish(run_dir, state, model, cfg)
 
-    check = TrainabilityCheck(model, optimizer, cfg.check_steps) if state["epoch"] == 0 else None
+    check = (TrainabilityCheck(model, optimizer, cfg.check_steps,
+                               direct_step_parameters=direct_step_parameters(cfg, model))
+             if state["epoch"] == 0 else None)
     if state["epoch"] == 0:
         first = next(iter(evals["val"])).to(device)
         check_deterministic(model, first.complex, first.x)
@@ -524,16 +723,7 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
         stats, tick = Stats(), time.time()
         for batch in train:
             batch = batch.to(device, non_blocking=True)
-            surrogate = train_step(model, batch, cfg, info, stats)
-            optimizer.zero_grad(set_to_none=True)
-            surrogate.backward()
-            if check is not None:
-                check.before_step()
-            if cfg.clip:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.clip)
-            optimizer.step()
-            if check is not None:
-                check.after_step()
+            optimization_step(model, batch, cfg, info, stats, optimizer, check=check)
         row: dict[str, Any] = {"epoch": epoch + 1, "lr": optimizer.param_groups[0]["lr"],
                                **{f"train_{k}": v for k, v in stats.mean().items()}, "train_time": time.time() - tick}
         if (epoch + 1) % cfg.eval_every == 0 or epoch + 1 == cfg.epochs:
@@ -594,7 +784,7 @@ def _scheduler(cfg: Config, optimizer, info: DatasetInfo, *, last_epoch: int = -
 
 
 def _line(row: Mapping[str, Any], info: DatasetInfo) -> str:
-    keep = ["epoch", "lr", "train_loss", "val_metric", "test_metric", "test_sd_metric", "train_time", "eval_time"]
+    keep = ["epoch", "lr", "train_ng_step_size", "train_loss", "val_metric", "test_metric", "test_sd_metric", "train_time", "eval_time"]
     kept = " ".join(f"kept{i}={row[f'train_kept{i}_0']:.2f}" for i in range(1, 9) if f"train_kept{i}_0" in row)
     parts = [f"{k.replace('_metric', f'_{info.metric}')}={row[k]:.4g}" for k in keep if k in row]
     return " ".join(parts + ([kept] if kept else []))

@@ -453,6 +453,93 @@ mixing after sampling. A custom baseline must be independent of the graph's
 draws given its inputs. The returned `sample.score_delta` is a surrogate
 term and cannot be used as a normalized log probability.
 
+### Projected natural-gradient scorer optimisation
+
+The default `scorer_optimizer=adam` preserves the original training and run IDs.
+For a learned, single-trajectory RB (or MC) scorer, enable the experimental
+matrix-free natural-gradient update:
+
+```sh
+uv run --no-sync python scripts/dataset_smoke.py configs/zinc.yaml estimator=rb scorer_optimizer=natural device=cuda batch_size=8
+uv run --no-sync python scripts/train.py configs/zinc.yaml estimator=rb scorer_optimizer=natural device=cuda
+```
+
+The network outside the scorer still uses Adam. Scorers instead receive direct
+increments from the exact conditional forest Fisher pullback (CG8), with
+fixed sampled histories and detached input features. There is no extra forest
+draw and the RB/MC loss is unchanged.
+
+Defaults: `ng_step_size=0.25`, `ng_score_damping=0.001`,
+`ng_parameter_damping=0.001`, `ng_cg_iterations=8`, `ng_score_cap=2.0`,
+`ng_fisher_mode=full` (or `diagonal` for ablation), and FP64 Fisher/solver
+arithmetic. The scorer step size follows the current/base Adam LR ratio,
+including schedule and warmup after resume. Ordinary `clip` and
+`weight_decay` affect Adam parameters only in this mode. Scorers are guarded
+by the projected *actual* score-change cap, verified by replay/backtracking.
+Rejected solves are skipped, not replaced by Adam updates. The startup
+trainability guard still fails fast on nonfinite gradients.
+
+Each metrics JSONL row reports `train_ng_step_size` and per-pool
+`train_ng_b1_*`, `train_ng_b2_*`, etc. (means per batch update, status
+fractions, and the maximum actual score change). Natural and Adam runs have
+different configuration hashes and cannot resume one another's checkpoints.
+
+### Natural-gradient profiling and ZINC pilot
+
+First compare isolated-GPU step time and peak memory with the same seed, batch
+size and RB estimator. These commands do not create training checkpoints:
+
+```sh
+uv run --no-sync python scripts/profile_ng.py configs/zinc.yaml estimator=rb scorer_optimizer=adam device=cuda --output runs/profile-adam.json
+uv run --no-sync python scripts/profile_ng.py configs/zinc.yaml estimator=rb scorer_optimizer=natural device=cuda --output runs/profile-ng.json
+```
+
+The throughput phase has **no instrumentation**; a later short breakdown
+records forward/backward, each pool's Fisher build, cached VJP setup, CG
+JVP/Fisher/VJP calls, and nonlinear safeguard. CUDA events do not synchronize
+at every stage. The regions are inclusive, and CUDA elapsed times include
+stream gaps; they must not be added as exclusive kernel times. Peak allocated
+and reserved GPU memory and padded Fisher storage are also reported. Profile
+on an isolated GPU before choosing concurrency.
+
+For a controlled pilot, prepare a 30-epoch, single-seed plan inside the repo:
+
+```sh
+uv run --no-sync python scripts/zinc_ng_pilot.py plan --root runs/zinc-ng-pilot --epochs 30 --seeds 0
+# Inside a GPU allocation, start with --jobs 1 or increase only after profiling.
+uv run --no-sync python scripts/zinc_ng_pilot.py run --root runs/zinc-ng-pilot --jobs 2 --diagnose
+uv run --no-sync python scripts/zinc_ng_pilot.py status --root runs/zinc-ng-pilot
+```
+
+Default arms: `adam` (RB+Adam); `ng-full` (full CG8, initial step 0.25);
+`ng-small` (full CG8, initial step 0.05); `ng-diag` (diagonal CG8).
+Optional `ng-cg4` tests four iterations. Choose a subset with `--arms` and
+more seeds with `--seeds 0 1 2`. Pass common scorer/data overrides when
+creating the plan, e.g. `--set gap=4 --set min_margin=-4` if testing a bounded
+scorer; every arm uses the same settings. Do not compare differently lifted
+inputs or different estimators as if they were an optimizer ablation.
+Use a new root for a changed experiment. The existing plan is reused on
+resume; each case has its own JSON config, stdout/stderr log, and checkpoint.
+
+`status` writes `results.csv`, with best validation MAE/epoch, runtime,
+retention and NG diagnostics, including the maximum actual score change.
+Select using validation, not test metrics. With `--diagnose`, completed
+cases also get a fresh fixed-validation-subset `ng_diagnostic.json` for
+`best.pt`; use `--diagnostic-device cuda` only if sufficient GPU headroom
+is available. To diagnose best or last separately on either CPU or GPU:
+
+```sh
+uv run --no-sync python scripts/diagnose_ng.py runs/zinc-ng-pilot/runs/ng-full-s0/best.pt --split val --subset 128 --draws 4 --device cpu --output runs/diagnostic.json
+```
+
+The diagnostic reports MAP and sampled loss, MC mean-prediction loss, vertex,
+edge and face retention fractions, per-level conditioned link margin quantiles,
+exact root/link inclusion probabilities and cycle-popping rounds. Near-zero
+or near-one marginal counts include structurally forced choices, so interpret
+them jointly with margins and retention. Diagnostic draws are fresh rather
+than historical training draws. Do not compare concurrent-run epoch times to
+isolated step profiling as though both had the same GPU utilisation.
+
 ### Cycle-popping schedule
 
 Pure cycle popping, including RB and MC, checks for completion after

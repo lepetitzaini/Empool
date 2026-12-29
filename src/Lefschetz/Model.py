@@ -344,7 +344,7 @@ class TrainabilityCheck:
     before_step raises at once if
       1. the model's parameters are not the same tensors, with the same storage, as at creation
          (a module was rebuilt and re-registered);
-      2. a trainable parameter is missing from the optimizer;
+      2. a trainable parameter is missing from both optimizer and direct updates, or is in both;
       3. a gradient is not finite;
       4. a parameter changed since the previous optimizer.step() (forward or backward wrote it).
     after_step raises, at the end of the window, if a trainable parameter never received a
@@ -353,10 +353,14 @@ class TrainabilityCheck:
     critical in the batch, so this one is checked over the whole window.
     """
 
-    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, steps: int = 20) -> None:
+    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, steps: int = 20, *,
+                 direct_step_parameters: Sequence[Tensor] = ()) -> None:
         self.model, self.optimizer, self.steps = model, optimizer, int(steps)
         self.ids = {n: (id(p), p.data_ptr()) for n, p in model.named_parameters()}
         self.trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+        self.direct_ids = {id(p) for p in direct_step_parameters}
+        if not self.direct_ids <= {id(p) for p in model.parameters() if p.requires_grad}:
+            raise ValueError("direct update parameters must be trainable model parameters")
         self.seen: set[str] = set()
         self.count = 0
         self.snapshot = self._copy()
@@ -378,9 +382,13 @@ class TrainabilityCheck:
             changed = sorted(set(now) ^ set(self.ids) | {n for n in set(now) & set(self.ids) if now[n] != self.ids[n]})
             problems.append(f"parameters were re-created or re-registered: {changed[:5]}")
         in_optimizer = {id(p) for group in self.optimizer.param_groups for p in group["params"]}
-        missing = sorted(n for n in self.trainable if n in params and id(params[n]) not in in_optimizer)
+        overlap = sorted(n for n, p in params.items() if id(p) in in_optimizer & self.direct_ids)
+        if overlap:
+            problems.append(f"parameters in both the optimizer and direct updates: {overlap[:5]}")
+        managed = in_optimizer | self.direct_ids
+        missing = sorted(n for n in self.trainable if n in params and id(params[n]) not in managed)
         if missing:
-            problems.append(f"trainable parameters missing from the optimizer: {missing[:5]}")
+            problems.append(f"trainable parameters missing from the optimizer/direct updates: {missing[:5]}")
         for n, p in params.items():
             if p.grad is not None:
                 self.seen.add(n)

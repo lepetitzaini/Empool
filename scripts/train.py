@@ -28,6 +28,7 @@ def main(argv: list[str]) -> None:
         if not cfg.pooling or cfg.pools < 1:
             raise ValueError("--compare-forests needs at least one active pooling stage")
         runs = [cfg.replace(eval_mode="sample", learn_scores=learn,
+                            scorer_optimizer=cfg.scorer_optimizer if learn else "adam",
                             name=f"{cfg.name}-{label}" if cfg.name else None)
                 for learn, label in ((True, "learned"), (False, "frozen"))]
     started = time.monotonic()
