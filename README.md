@@ -581,6 +581,46 @@ multiplicity. The `rule=kappa` ablation uses unit absolute integer incidence
 and can accept pairs with multiplicity greater than one. The old `rule=eps`
 setting still works and shares the same run directories as `rule=kappa`.
 
+## Graph pooling benchmarks
+
+Install the `data` extra for PyTorch Geometric. The benchmark consumes the
+same graph-lifted batches and splits as the dataset tools. It uses only vertex
+features. Input edge attributes such as categorical bond IDs are ignored.
+
+```python
+from Lefschetz.data import load
+from empool_benchmarks.graph import GCNBackbone, IdentityPool
+
+data = load("proteins", lifting="graph")
+batch = data.store.batch(data.splits["train"][:8])
+model = GCNBackbone(data.info.in_channels[0], data.info.out_channels,
+                    pools=[IdentityPool(), IdentityPool()])
+out = model(batch)
+print(out.prediction.shape, out.sizes)
+```
+
+The control keeps all four GCN layers by default. Two layers precede the
+first pool and one follows each pool. The head reads concatenated per-graph
+sums from the encoder and both blocks. Use `jk="last"` for final features
+only or `readout="mean"` for averages. Keep these choices fixed across
+methods. Use a fresh operator per stage for independent parameters.
+
+Subclass `PoolingOperator` and return a `PoolingResult` with the same feature
+width and graph IDs. COO entries run from source to target. Each non-loop
+input edge appears in both directions, each loop once. Parallel edges remain
+distinct. Optional scalar weights follow this directed order and must be
+finite and nonnegative. Each GCN block normalizes its incoming adjacency
+after adding a unit diagonal. These message-passing weights and extra loops
+never enter the next pool. For soft assignments, `PoolingResult.from_dense`
+converts a fixed number of clusters per graph and preserves gradients on
+nonzero entries. Remove padding first.
+
+The result exposes raw predictions, unweighted scalar losses (for example
+`pool0.entropy`), per-stage samples and batch totals of nodes and directed
+edges. Loss weights and any score-function estimator belong to the training
+loop. Adapter validation is enabled by default. Use `validate=False` for
+timing after checking the operators to avoid additional CUDA synchronizations.
+
 ## Development
 
 Run `uv lock` after editing dependencies. Commit `pyproject.toml` and
