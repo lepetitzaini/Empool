@@ -1,0 +1,17 @@
+# Mesh classification pilot. split_seed controls validation only.
+dataset: shrec11
+lifting: simplicial
+features: geometry
+split_protocol: split16
+split_seed: 0
+channels: 64
+encoder_layers: 2
+pools: 2
+block_layers: 1
+readout: mean
+message_passing: flow
+feature_pooling: full
+estimator: rb
+batch_size: 8
+eval_batch_size: 8
+epochs: 100

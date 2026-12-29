@@ -107,6 +107,8 @@ Existing YAML files keep their default lifting, split and run IDs.
 | --- | --- | --- | --- |
 | ZINC, ZINC-full, MolHIV, Peptides | `ring` | `graph` | `official` |
 | PROTEINS, NCI1, REDDIT-BINARY | `graph` | — | `published` (10 folds) |
+| SHREC11 | `simplicial` | — | `split16` |
+| Cube Engraving | `simplicial` | — | `official` (archive) |
 | MANTRA-2, MANTRA-3 | `simplicial` | — | `stratified` (60/20/20) |
 
 For graph pooling comparisons, `lifting=graph` builds the undirected
@@ -137,6 +139,64 @@ partition before preparing a new root. The first load of an older cache
 needs write access to create this manifest. Copy it with `processed/` and
 any `predefined/` files for offline use. Workers sharing a root rely on
 filesystem support for advisory locks and atomic rename.
+
+### Mesh classification on SHREC11 and Cube Engraving
+
+Use the downsampled triangular OBJ releases from [MeshCNN](https://github.com/ranahanocka/MeshCNN).
+Both configs use cross-entropy and multiclass accuracy. The YAML settings are pilot choices.
+
+```sh
+uv run --no-sync python scripts/prepare_data.py configs/shrec11.yaml configs/cube-engraving.yaml workers=2 verify=-1
+uv run --no-sync python scripts/gpu_check.py configs/shrec11.yaml steps=1
+uv run --no-sync python scripts/train.py configs/shrec11.yaml split_seed=0 seed=0
+```
+
+| Config | Classes | Source train | Fit | Validation | Test |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `shrec11.yaml` | 30 | 480 | 420 | 60 | 120 |
+| `cube-engraving.yaml` | 22 | 3,722 | 3,348 | 374 | 659 |
+
+The SHREC11 `split16` protocol uses the specific archive's 16 train and 4 test
+objects per class. Cube Engraving `official` uses the distributed train/test
+folders. The [paper](https://arxiv.org/abs/1809.05910) reports 23 Cube classes
+and 3,910/690 examples. This archive contains 22 classes and 3,722/659.
+Report results as the archive variant. For model selection, `split_seed` draws
+2 and 17 validation objects per class respectively from the source training
+sets. Training uses the remaining objects. Changing this seed measures
+validation sensitivity with a fixed test set. No augmented copies are loaded
+or generated. Apply any future augmentation only after splitting, on training IDs.
+
+The adapter checks the original archives' SHA-256 digests before reading any OBJ.
+For manual preparation, place [shrec_16.tar.gz](https://dl.dropboxusercontent.com/s/w16st84r6wc57u7/shrec_16.tar.gz)
+and [cubes.tar.gz](https://dl.dropboxusercontent.com/s/2bxs5f9g60wa0wr/cubes.tar.gz)
+under `<root>/mesh/`. Keep the archives compressed. Copy `processed/` and
+`splits/` to an offline machine. All validation seeds and feature views reuse
+one raw geometry cache per dataset.
+
+The native triangles generate the signed simplicial complex. The converter
+checks indices, finite geometry, unique faces, exactly two faces per edge
+and a single cycle around each vertex. Use `verify=-1` on initial preparation
+to check the integer chain condition on every example. SHREC11 needs no repairs.
+The pinned Cube release contains 34 collinear triangles across 33 objects.
+For each, the converter replaces the longest edge with the diagonal joining
+the middle vertex to the opposite vertex of the neighboring triangle.
+This preserves vertex positions and cell counts. The manifest lists
+`mesh_ids` in store order (sorted by class and filename), `classes`, and
+`edge_flips` per affected ID. Each flip stores the two old endpoints followed
+by the two new endpoints, in zero-based OBJ vertex order. Apply in list order.
+Use the same repaired complexes and split manifest for every baseline.
+
+Coordinates are centered per object and divided by maximum radius.
+`store.pos` and `batch.pos` expose these coordinates separately from model
+inputs. With `features=geometry`, `batch.x[1]` holds five edge features in
+canonical edge order: interior dihedral angle (flat = pi), two sorted opposite
+angles in radians, and two independently sorted altitude-to-edge-length ratios.
+These are MeshCNN-style features with our own numerical conventions.
+Each channel uses the training edges' mean and population standard deviation
+(unit divisor for constant channels). The values are in
+`data.info.options["edge_mean"]` and `["edge_scale"]`. Vertices and faces
+start with learned constants. Use `features=constant` to remove all geometric
+inputs while keeping the complex and split fixed.
 
 ### Q1.1 graph pooling on TU datasets
 

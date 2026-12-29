@@ -30,7 +30,7 @@ def prepare(tmp_path, monkeypatch):
     def offline(*args):
         pytest.fail("fixture must not download anything")
 
-    monkeypatch.setattr(tu.urllib.request, "urlretrieve", offline)
+    monkeypatch.setattr("urllib.request.urlretrieve", offline)
 
     def make(name, extra_edge=""):
         prefix = name.upper()

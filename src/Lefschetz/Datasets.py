@@ -6,6 +6,7 @@
         out = model(batch.complex, batch.x, copies=4)
 
 Datasets (standard splits, so that baselines run on identical data):
+  shrec11, cube-engraving     Triangular meshes, geometric edge inputs, classification accuracy.
   proteins, nci1, reddit-binary  TU graphs with vertex inputs and published folds, accuracy.
   zinc, zinc-full             PyG ZINC (12k subset / 250k), ring lifting; regression, MAE.
   molhiv                      OGB ogbg-molhiv, scaffold split, ring lifting; binary, ROC-AUC.

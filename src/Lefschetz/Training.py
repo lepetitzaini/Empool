@@ -93,7 +93,7 @@ class Config:
     root: str = "data"
     max_ring: Optional[int] = None          # molecules; default per dataset (Datasets.RING_DEFAULTS)
     task: Optional[str] = None              # MANTRA: orientability | betti | name | homeomorphism
-    features: str = "none"                  # MANTRA or TU vertex feature policy
+    features: str = "none"                  # MANTRA, TU or mesh feature policy
     split_seed: int = 0                     # generated partitions only
     subdivide_test: bool = False            # MANTRA: also evaluate on the subdivided test set
     lifting: str = dataclasses.field(default="auto", kw_only=True)
@@ -472,7 +472,7 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     info = data.info
     split_hash = info.options.get("split_sha256")
     if saved is not None and saved["state"].get("split_sha256", split_hash) != split_hash:
-        raise ValueError("balanced MANTRA split differs from the checkpoint")
+        raise ValueError("dataset split differs from the checkpoint")
     model = build_model(cfg, info).to(device)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg.lr,
                                  weight_decay=cfg.weight_decay)

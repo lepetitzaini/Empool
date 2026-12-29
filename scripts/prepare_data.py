@@ -25,6 +25,10 @@ def main(argv: list[str]) -> None:
         start = time.time()
         spec = cfg.dataset_spec()
         data = load_spec(spec, cfg.root, workers=workers, verify=verify)
+        if "mesh_ids" in data.info.options:
+            repairs = data.info.options["edge_flips"]
+            print(f"{len(data.info.classes)} classes, {sum(map(len, repairs.values()))} edge flips "
+                  f"on {len(repairs)} meshes (see manifest)")
         if spec.balanced:
             opts = data.info.options
             print(f"{len(opts['cohort']['classes'])} types x {spec.target_count} examples, "

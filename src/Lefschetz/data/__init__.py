@@ -32,7 +32,7 @@ def load(name: str, root: str = "data", max_ring: Optional[int] = None, task: Op
          max_vertices: int | None = None) -> Data:
     """Convert once and reuse the store. See DatasetSpec for representation and split options.
 
-    verify checks up to this many MANTRA examples during conversion (-1 for all).
+    verify checks up to this many MANTRA or mesh examples during conversion (-1 for all).
     workers=0 converts locally. force rebuilds the store, preserving split integrity.
     """
     spec = DatasetSpec(name, lifting=lifting, max_ring=max_ring, task=task, features=features,

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import tempfile
+import urllib.request
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -29,13 +30,32 @@ def atomic_path(path: Path):
         tmp.unlink(missing_ok=True)
 
 
+def download_checked(path: Path, url: str, expected: str) -> Path:
+    def check(file):
+        if hashlib.sha256(file.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"checksum mismatch for {path.name}")
+
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock"):
+            if not path.exists():
+                with atomic_path(path) as tmp:
+                    urllib.request.urlretrieve(url, str(tmp))
+                    check(tmp)
+                return path
+    check(path)
+    return path
+
+
 def _digest(options: dict) -> str:
     return hashlib.sha256(json.dumps(options, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
 def _store_path(root, spec) -> Path:
     """Keep v1 filenames for unchanged data. Split-dependent test variants need their own store."""
-    if spec.balanced:
+    if spec.name in ("shrec11", "cube-engraving"):
+        tag = "mesh-" + spec.split_options()["archive_sha256"][:16] + "-" + spec.features
+    elif spec.balanced:
         tag = "balanced-" + _digest(dict(spec.split_options(), features=spec.features,
                                          subdivide_test=spec.subdivide_test))
     elif spec.lifting == "ring":
@@ -55,6 +75,9 @@ def _store_path(root, spec) -> Path:
 
 
 def _store_spec(root, spec):
+    # Cache unstandardized mesh geometry once for every validation seed and feature view.
+    if spec.name in ("shrec11", "cube-engraving"):
+        return replace(spec, features="geometry")
     # Respect existing v1 files, including nonzero seeds. Only test subdivisions
     # change store contents, so new plain MANTRA runs share a seed-zero store.
     if (spec.name.startswith("mantra-") and not spec.subdivide_test
@@ -96,6 +119,10 @@ def _manifest(root, spec, data: Data):
     record = {"schema": 1, "dataset": spec.split_options(), "size": size,
               "targets_sha256": hashlib.sha256(y[:size].contiguous().numpy().tobytes()).hexdigest(),
               "splits": {key: ids.tolist() for key, ids in splits.items()}}
+    if "mesh_ids" in data.info.options:
+        record.update(mesh_ids=data.info.options["mesh_ids"], classes=data.info.classes,
+                      edge_flips=data.info.options["edge_flips"])
+        data.info.options["split_sha256"] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
     if spec.balanced:
         cohort = data.info.options["cohort"]
         parents = cohort["source_ids"]
@@ -148,10 +175,10 @@ def load_cached(spec, adapter, root, workers, verify, force):
     if adapter.partition is not None:
         options = spec.split_options()
         if (data.info.options.get("archive_sha256") != options.get("archive_sha256")
-                or data.info.options.get("features") != spec.features):
-            raise ValueError(f"processed graph cache does not match requested source or features: {path}")
-        data.splits = adapter.partition(spec, data.store.y, root)
-        data.info.options.update(options, split_protocol=spec.split_protocol)
+                or data.info.options.get("features") != base.features):
+            raise ValueError(f"processed cache does not match requested source or features: {path}")
+        data.splits = adapter.partition(spec, data, root)
+        data.info.options.update(options, split_protocol=spec.split_protocol, features=spec.features)
     elif base != spec:
         data.splits = partition(spec, data.store.y, root)
         data.info.options["split_seed"] = spec.split_seed

@@ -1,19 +1,16 @@
 """TU graph classification in original graph order. External features live on vertices only."""
 from __future__ import annotations
 
-import hashlib
 import json
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
 import torch
-from filelock import FileLock
 
 from ...Lifting import graph_complex
-from ..cache import atomic_path
+from ..cache import download_checked
 from ..splits import partition, validate_splits
 from ..storage import ComplexStore, Data, DatasetInfo, _map, _pack, _unpack_all
 
@@ -49,23 +46,6 @@ SOURCES = {
 }
 
 
-def _download(path: Path, url: str, expected: str) -> Path:
-    def check(file):
-        if hashlib.sha256(file.read_bytes()).hexdigest() != expected:
-            raise ValueError(f"checksum mismatch for {path.name}")
-
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(path) + ".lock"):
-            if not path.exists():
-                with atomic_path(path) as tmp:
-                    urllib.request.urlretrieve(url, str(tmp))
-                    check(tmp)
-                return path
-    check(path)
-    return path
-
-
 def _published_folds(rows, size):
     """Preserve both the outer test split and the published inner validation split."""
     if not isinstance(rows, list) or len(rows) != 10:
@@ -85,14 +65,15 @@ def _published_folds(rows, size):
     return folds
 
 
-def splits(spec, y, root):
+def splits(spec, data, root):
+    y = data.store.y
     if spec.split_protocol != "published":
         return partition(spec, y, root)
     source = SOURCES[spec.name]
     url = (f"https://raw.githubusercontent.com/diningphil/gnn-comparison/{SPLIT_REVISION}/"
            f"data_splits/{source.split_path}_splits.json")
     path = Path(root, "splits", "sources", f"{spec.name}-{SPLIT_REVISION}.json")
-    raw = _download(path, url, source.split_sha256)
+    raw = download_checked(path, url, source.split_sha256)
     return _published_folds(json.loads(raw.read_text(encoding="utf-8")), len(y))[spec.fold]
 
 
@@ -154,7 +135,7 @@ def convert(spec, root, workers, verify) -> Data:
     name = spec.name.upper()
     path = Path(root, "tu", f"{name}.zip")
     url = f"https://www.chrsmrrs.com/graphkerneldatasets/{name}.zip"
-    with ZipFile(_download(path, url, source.archive_sha256)) as archive:
+    with ZipFile(download_checked(path, url, source.archive_sha256)) as archive:
         jobs, y = _graphs(archive, name, spec.features)
     if len(y) != source.graphs:
         raise ValueError(f"unexpected graph count for {name}")

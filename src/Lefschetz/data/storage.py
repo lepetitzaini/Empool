@@ -34,21 +34,24 @@ class DatasetInfo:
 
 class Batch:
     """complex: the batched MuLefschetzComplex; x: per-dimension inputs (None where there are none);
-    y: (num_graphs, targets); ids: the graphs' ids in the store."""
+    y: (num_graphs, targets); ids: graph ids; pos: optional vertex positions, separate from model inputs."""
 
-    __slots__ = ("complex", "x", "y", "ids")
+    __slots__ = ("complex", "x", "y", "ids", "pos")
 
-    def __init__(self, complex: MuLefschetzComplex, x: list[Optional[Tensor]], y: Tensor, ids: Tensor) -> None:
+    def __init__(self, complex: MuLefschetzComplex, x: list[Optional[Tensor]], y: Tensor, ids: Tensor,
+                 pos: Optional[Tensor] = None) -> None:
+        self.pos = pos
         self.complex, self.x, self.y, self.ids = complex, x, y, ids
 
     def to(self, device, non_blocking: bool = False) -> Batch:
         move = lambda t: None if t is None else t.to(device, non_blocking=non_blocking)  # noqa: E731
-        return Batch(self.complex.to(device, non_blocking), [move(t) for t in self.x], move(self.y), self.ids)
+        return Batch(self.complex.to(device, non_blocking), [move(t) for t in self.x],
+                     move(self.y), self.ids, move(self.pos))
 
     def pin_memory(self) -> Batch:
         """Called by the DataLoader (pin_memory=True), so that to(device, non_blocking=True) overlaps."""
         pin = lambda t: None if t is None else t.pin_memory()  # noqa: E731
-        return Batch(self.complex.pin_memory(), [pin(t) for t in self.x], pin(self.y), self.ids)
+        return Batch(self.complex.pin_memory(), [pin(t) for t in self.x], pin(self.y), self.ids, pin(self.pos))
 
     def __len__(self) -> int:
         return self.complex.num_graphs
@@ -70,7 +73,8 @@ class ComplexStore:
 
     def __init__(self, num_cells: Tensor, mu_index: dict, mu_plus: dict, mu_minus: dict, inc_ptr: dict,
                  x: list[Optional[Tensor]], y: Tensor, vertex_index: Optional[dict] = None,
-                 vertex_ptr: Optional[dict] = None) -> None:
+                 vertex_ptr: Optional[dict] = None, pos: Optional[Tensor] = None) -> None:
+        self.pos = pos
         self.num_cells, self.mu_index, self.mu_plus, self.mu_minus = num_cells, mu_index, mu_plus, mu_minus
         self.inc_ptr, self.x, self.y = inc_ptr, x, y
         self.vertex_index = {} if vertex_index is None else vertex_index
@@ -80,7 +84,7 @@ class ComplexStore:
 
     def __setstate__(self, state: dict) -> None:
         """Also accept whole stores pickled before sparse supports were added."""
-        self.vertex_index, self.vertex_ptr = {}, {}
+        self.vertex_index, self.vertex_ptr, self.pos = {}, {}, None
         vars(self).update(state)
 
     @property
@@ -154,11 +158,14 @@ class ComplexStore:
             x.append(t.float() if t.is_floating_point() else t.long())
         vertex_index = {k: gather(block, self.vertex_ptr[k], k, 0)[0] for k, block in self.vertex_index.items()}
         cx = MuLefschetzComplex(totals, index, plus, minus, graph, B, vertex_index=vertex_index)
-        return Batch(cx, x, self.y[ids], ids)
+        pos = None if self.pos is None else self.pos[_ranges(self.cell_ptr[:, 0], ids)[0]]
+        return Batch(cx, x, self.y[ids], ids, pos)
 
     def state(self) -> dict:
         state = {"num_cells": self.num_cells, "mu_index": self.mu_index, "mu_plus": self.mu_plus,
                  "mu_minus": self.mu_minus, "inc_ptr": self.inc_ptr, "x": self.x, "y": self.y}
+        if self.pos is not None:
+            state["pos"] = self.pos
         if self.vertex_index:
             state.update(vertex_index=self.vertex_index, vertex_ptr=self.vertex_ptr)
         return state
@@ -184,8 +191,11 @@ class ComplexStore:
             vertex_index[k] = _index_dtype(torch.cat([block for block, _ in parts], dim=1))
             vertex_ptr[k] = _offsets(torch.cat([nnz for _, nnz in parts]))
         x = [None if stores[0].x[k] is None else _compact(torch.cat([s.x[k] for s in stores])) for k in range(d + 1)]
+        if any((s.pos is None) != (stores[0].pos is None) for s in stores):
+            raise ValueError("cannot concatenate stores with and without vertex positions")
+        pos = None if stores[0].pos is None else torch.cat([s.pos for s in stores])
         return cls(torch.cat([s.num_cells for s in stores]), index, plus, minus, ptr, x,
-                   torch.cat([s.y for s in stores]), vertex_index, vertex_ptr)
+                   torch.cat([s.y for s in stores]), vertex_index, vertex_ptr, pos)
 
     def _local_vertex_support(self, k: int) -> tuple[Tensor, Tensor]:
         """Local support and per-graph lengths for concatenation with an explicitly supported store."""

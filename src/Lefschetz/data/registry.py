@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .adapters import balanced as balanced_mantra
-from .adapters import mantra, molecular, tu
+from .adapters import mantra, mesh, molecular, tu
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,8 @@ REGISTRY = {
     name: Adapter(molecular.convert, name.split("-")[0], ("ring", "graph"), ("official",), bound)
     for name, bound in RING_DEFAULTS.items()
 }
+for name, source in mesh.SOURCES.items():
+    REGISTRY[name] = Adapter(mesh.convert, name, ("simplicial",), (source.protocol,), partition=mesh.splits)
 for name in tu.SOURCES:
     REGISTRY[name] = Adapter(tu.convert, name, ("graph",),
                              ("published", "stratified_kfold", "stratified", "predefined"), partition=tu.splits)
@@ -102,7 +104,14 @@ class DatasetSpec:
                     raise ValueError(f"{key} must be an integer >= {minimum}")
         elif self.target_count is not None or self.n_moves != 30 or self.balance_seed != 42:
             raise ValueError("target_count, n_moves and balance_seed require balanced MANTRA")
-        if self.name in tu.SOURCES:
+        if self.name in mesh.SOURCES:
+            if self.features == "none":
+                object.__setattr__(self, "features", "geometry")
+            if self.features not in ("geometry", "constant"):
+                raise ValueError("mesh features must be geometry or constant")
+            if self.task is not None or self.subdivide_test or self.min_class != 50 or self.version != "latest":
+                raise ValueError("MANTRA options do not apply to meshes")
+        elif self.name in tu.SOURCES:
             choices = tu.SOURCES[self.name].features
             if self.features == "none":  # legacy default for unspecified features
                 object.__setattr__(self, "features", choices[0])
@@ -133,6 +142,10 @@ class DatasetSpec:
                           target_count=self.target_count, n_moves=self.n_moves, balancer=balanced_mantra.REVISION)
             if self.max_vertices is not None:
                 result["max_vertices"] = self.max_vertices
+        if self.name in mesh.SOURCES:
+            source = mesh.SOURCES[self.name]
+            result.update(archive_sha256=source.archive_sha256, split_seed=self.split_seed,
+                          validation_per_class=source.validation_per_class)
         if self.split_protocol.startswith("stratified"):
             result["split_seed"] = self.split_seed
         if self.split_protocol == "published":
