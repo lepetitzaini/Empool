@@ -206,3 +206,26 @@ def test_checkpoint_evaluation(cohort, task, tmp_path):
     del state["config"]["max_vertices"]
     torch.save(state, path)
     assert not evaluate_subdivisions(path, variants=["stellar75"])["split_verified"]
+
+
+def test_prepare_subdivisions_cli(cohort, tmp_path, monkeypatch):
+    import runpy
+    import sys
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    data = load_spec(cohort, tmp_path)
+    out = tmp_path / "prepared.json"
+    script = scripts / "prepare_subdivisions.py"
+    cfg = scripts.parent / "configs/mantra2-balanced-homeomorphism.yaml"
+    monkeypatch.setattr(sys, "argv", [str(script), str(cfg), "target_count=5", f"root={tmp_path}",
+                                      "--variants", "stellar75", "barycentric", "--output", str(out)])
+    for _ in range(2):
+        runpy.run_path(str(script), run_name="__main__")
+        report = json.loads(out.read_text())["datasets"][0]
+        assert report["shared_source_counts"]["train_test"] == 2
+        assert report["splits"]["train"]["class_counts"] == [3, 3]
+        assert report["split_sha256"] == data.split_sha256
+        for variant in ("stellar75", "barycentric"):
+            assert report["variants"][variant]["parents"] == data.splits["test"].tolist()
+    assert len(list((tmp_path / "processed/subdivisions").glob("*/*.pt"))) == 2

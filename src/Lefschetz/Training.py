@@ -45,6 +45,7 @@ from filelock import FileLock
 from torch import Tensor
 
 from .data import Batch, Data, DatasetInfo, DatasetSpec, load_spec, loader
+from .data.audit import check_fingerprints, preprocessing_sha256
 from .MatchingSampler import MatchingSample, ProbabilityRequest
 from .FeaturePooling import PoolingMode, check_feature_pooling
 from .FlowMP import MessagePassing, check_message_passing
@@ -470,9 +471,11 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     if data is None:
         data = load_spec(cfg.dataset_spec(), cfg.root)
     info = data.info
-    split_hash = info.options.get("split_sha256")
-    if saved is not None and saved["state"].get("split_sha256", split_hash) != split_hash:
-        raise ValueError("dataset split differs from the checkpoint")
+    digest = preprocessing_sha256(data)
+    if saved is not None:
+        missing = check_fingerprints(saved["state"], data, digest)
+        if missing:
+            log(f"Resuming legacy checkpoint without {missing}. Verify the original inputs.")
     model = build_model(cfg, info).to(device)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=cfg.lr,
                                  weight_decay=cfg.weight_decay)
@@ -484,8 +487,6 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     evals = {s: loader(data, s, cfg.eval_batch_size, num_workers=cfg.num_workers, pin_memory=pin) for s in splits}
 
     state = {"epoch": 0, "best": None, "best_epoch": None, "best_metrics": None, "stopped": False}
-    if split_hash is not None:
-        state["split_sha256"] = split_hash
     if saved is not None:
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
@@ -503,6 +504,7 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
     else:
         log(f"{run_dir}: {data!r}")
         log(f"model: {count_parameters(model):,} trainable parameters on {device}")
+    state.update(split_sha256=data.split_sha256, preprocessing_sha256=digest)
     if not cfg.resume or not config_file.is_file() or state["epoch"] == 0:
         tmp = config_file.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(dataclasses.asdict(cfg), indent=2), encoding="utf-8")
@@ -544,7 +546,7 @@ def _fit(cfg: Config, data: Optional[Data], log, run_dir: str) -> dict[str, Any]
                 state.update(best=val, best_epoch=epoch + 1,
                              best_metrics={k: v for k, v in row.items() if k.startswith(("val_", "test"))})
                 torch.save({"model": model.state_dict(), "epoch": epoch + 1, "config": dataclasses.asdict(cfg),
-                            "split_sha256": state.get("split_sha256")},
+                            "split_sha256": data.split_sha256, "preprocessing_sha256": digest},
                            os.path.join(run_dir, "best.pt"))
             if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                 scheduler.step(val)
@@ -633,6 +635,7 @@ def _save(path: str, model, optimizer, scheduler, state: dict, cfg: Config) -> N
 
 def _finish(run_dir: str, state: dict, model, cfg: Config) -> dict:
     summary = {"done": True, "run_dir": run_dir, "epochs": state["epoch"], "stopped_early": state["stopped"],
+               "split_sha256": state.get("split_sha256"), "preprocessing_sha256": state.get("preprocessing_sha256"),
                "best_epoch": state["best_epoch"], "best_val": state["best"], **(state["best_metrics"] or {}),
                "parameters": count_parameters(model), "total_parameters": count_parameters(model, trainable=False),
                "message_passing_layers": len(model.encoder.layers) + sum(len(b.layers) for b in model.blocks),

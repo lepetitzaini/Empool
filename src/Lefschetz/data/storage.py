@@ -223,6 +223,7 @@ class Data:
     store: ComplexStore
     splits: dict[str, Tensor]
     info: DatasetInfo
+    split_sha256: str | None = None
 
     def __repr__(self) -> str:
         sizes = {k: len(v) for k, v in self.splits.items()}

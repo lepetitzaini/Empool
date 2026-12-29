@@ -122,7 +122,6 @@ def _manifest(root, spec, data: Data):
     if "mesh_ids" in data.info.options:
         record.update(mesh_ids=data.info.options["mesh_ids"], classes=data.info.classes,
                       edge_flips=data.info.options["edge_flips"])
-        data.info.options["split_sha256"] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
     if spec.balanced:
         cohort = data.info.options["cohort"]
         parents = cohort["source_ids"]
@@ -133,8 +132,10 @@ def _manifest(root, spec, data: Data):
                    for a, b in (("train", "val"), ("train", "test"), ("val", "test"))}
         record.update(cohort=cohort, type_ids=y[:size, 0].tolist(), shared_source_counts=overlap)
         data.info.options["shared_source_counts"] = overlap
-        digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
-        data.info.options.update(type_ids=record["type_ids"], split_sha256=digest)
+        data.info.options["type_ids"] = record["type_ids"]
+    data.split_sha256 = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    if spec.balanced or "mesh_ids" in data.info.options:
+        data.info.options["split_sha256"] = data.split_sha256
     path = manifest_path(root, spec)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)

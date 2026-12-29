@@ -9,6 +9,7 @@ from sklearn.metrics import balanced_accuracy_score, f1_score
 
 from .Training import Config, build_model, resolve_device, scores
 from .data import load_spec
+from .data.audit import preprocessing_sha256
 from .data.subdivisions import default_variants, select_parents, subdivision_shards
 
 
@@ -88,6 +89,9 @@ def evaluate_subdivisions(checkpoint, *, root=None, device=None, variants=None, 
         raise ValueError("checkpoint split does not match this MANTRA cohort and partition")
     if fingerprint is None:
         log("Legacy checkpoint without a split fingerprint. Verify the original manifest before reporting.")
+    preprocessing = preprocessing_sha256(data)
+    if saved.get("preprocessing_sha256") is not None and saved["preprocessing_sha256"] != preprocessing:
+        raise ValueError("checkpoint preprocessing differs from the MANTRA inputs")
     variants = default_variants(info.dim) if variants is None else list(variants)
     if not variants or len(set(variants)) != len(variants):
         raise ValueError("choose at least one variant, without duplicates")
@@ -115,6 +119,7 @@ def evaluate_subdivisions(checkpoint, *, root=None, device=None, variants=None, 
     truth = data.store.y[test, 0].long().numpy()
     report = dict(schema=1, checkpoint_sha256=digest, epoch=saved["epoch"], dataset=spec.split_options(),
                   task=spec.task, features=spec.features, classes=info.classes, split_sha256=opts["split_sha256"],
+                  preprocessing_sha256=preprocessing, preprocessing_verified=saved.get("preprocessing_sha256") is not None,
                   split_verified=fingerprint is not None, shared_source_counts=opts["shared_source_counts"],
                   types=cohort["classes"], eval_mode=cfg.eval_mode, eval_copies=copies, eval_seed=seed,
                   training_seed=cfg.seed, device=str(device), tf32=cfg.tf32, batch_size=batch_size,

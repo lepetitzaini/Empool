@@ -140,6 +140,71 @@ needs write access to create this manifest. Copy it with `processed/` and
 any `predefined/` files for offline use. Workers sharing a root rely on
 filesystem support for advisory locks and atomic rename.
 
+### Dataset verification and benchmarking
+
+Prepare each config and its overrides once. All dataset tools accept multiple
+YAML paths followed by shared `key=value` overrides. Use `--output path.json`
+for an atomic report. Without it, preparation keeps the short console summary
+and the other tools print JSON. Use separate report paths outside the cache.
+
+```sh
+cfg=configs/shrec11.yaml
+uv run --no-sync python scripts/prepare_data.py "$cfg" workers=2 verify=-1 --output runs/preparation.json
+uv run --no-sync python scripts/verify_data.py "$cfg" --output runs/verification.json
+uv run --no-sync python scripts/dataset_stats.py "$cfg" --output runs/stats.json
+uv run --no-sync python scripts/dataset_smoke.py "$cfg" device=cpu --output runs/smoke.json
+```
+
+Reports include the resolved dataset spec, feature widths and vocabularies,
+partition sizes, target summaries, cell counts (min, mean, median, p95, max),
+cache bytes and fingerprints. The original count excludes derived `test_sd`
+examples. Balanced MANTRA reports shared source counts separately from
+example overlap. A warm cache has `preprocessing_seconds: null`. On a miss
+the preparation time includes any necessary downloads, conversion, checks
+and cache publication. Use an empty root to measure cold preparation.
+
+- `verify_data.py` rechecks the processed inputs even on cache hits. It checks
+  coverage, target domains, feature ranges, offsets, local indices, multiplicities
+  and the integer chain condition on every batch. Use `batch_size=16` to bound
+  memory on large complexes. Throughput includes validation. Peak input bytes
+  count the logical tensor payload of the largest visited batch. Raw MANTRA
+  homology comparisons still run during initial conversion via `verify=-1`.
+- `dataset_smoke.py` builds a fresh model for one shuffled optimizer step and
+  checks deterministic MAP validation on one batch. It never updates a checkpoint
+  or scores test examples. Step time includes backward and the optimizer. On CUDA
+  it reports peak allocated PyTorch bytes through the first step, including the
+  model. CPU reports null for this field. Use `scripts/gpu_check.py` for repeated
+  timing and sampler comparisons.
+- `prepare_subdivisions.py` populates the same held-out shards as
+  `evaluate_subdivisions.py` without a model. The base config must be prepared
+  balanced MANTRA with `subdivide_test=false`. Keep overrides before `--variants`.
+  Omitting variants selects the dimension-specific defaults.
+
+```sh
+cfg=configs/mantra2-balanced-homeomorphism.yaml
+uv run --no-sync python scripts/prepare_data.py "$cfg"
+uv run --no-sync python scripts/prepare_subdivisions.py "$cfg" --variants stellar75 barycentric --bary-per-type 100 --output runs/shards.json
+```
+
+New training runs store two SHA-256 fingerprints in the best checkpoint,
+resume state and summary. The split fingerprint covers the canonical manifest.
+The preprocessing fingerprint covers the converter version, task, class and
+feature schema, and ordered store tensors including targets and geometry.
+It excludes paths and training seeds. Training-only standardization can change
+these tensors when a split changes. Resume and evaluation reject mismatches.
+Older checkpoints can lack either fingerprint. Check their original data
+before comparing results. Only load trusted local caches and checkpoints.
+
+```sh
+uv run --no-sync python scripts/evaluate.py runs/my-run/best.pt --device cpu --output runs/validation.json
+uv run --no-sync python scripts/evaluate.py runs/my-run/best.pt --split test --eval-mode sample --eval-copies 8 --eval-seed 0 --output runs/test.json
+```
+
+Standalone evaluation defaults to the validation set and the saved inference
+settings. Use `--root` to relocate the data and `--batch-size` to change the
+evaluation batch size. Check `unverified_fingerprints` for legacy checkpoints.
+Undefined ROC AUC or AP on a split without both labels is reported as null.
+
 ### Mesh classification on SHREC11 and Cube Engraving
 
 Use the downsampled triangular OBJ releases from [MeshCNN](https://github.com/ranahanocka/MeshCNN).
