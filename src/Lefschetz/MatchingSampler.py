@@ -12,6 +12,7 @@ from .MorseMatching import MorseMatching, used_links
 from .MuLefschetzComplex import MuLefschetzComplex
 from .OneSample import OneSampleMode, score_difference
 from .PairingGraph import PairingGraph, PairingRule, canonical_rule
+from .ScoreReplay import ConditionalScoreState
 
 Scores = Union[
     Mapping[int, tuple[Tensor, Tensor]],
@@ -147,6 +148,7 @@ class MatchingSampler:
         generator: torch.Generator | None = None,
         *,
         _top: _RepeatedTop | None = None,
+        capture_replay: bool = False,
     ) -> MatchingSample:
         """Draw one matching per graph of the batch, top-down from level d to level 1.
 
@@ -161,7 +163,10 @@ class MatchingSampler:
             "rloo_entropy" also reports detached, exact conditional entropies.
             "rb" and "mc" draw an auxiliary forest at each main history, returning
             score_delta with auxiliary roots marginalized or sampled, respectively.
+        capture_replay records the conditioned score state at each nonempty main-history level.
         """
+        if capture_replay and _top is not None:
+            raise ValueError("score replay requires a single trajectory")
         if mode not in ("sample", "map"):
             raise ValueError(f"unknown mode {mode!r}")
         if probabilities in ("rb", "mc") and (mode != "sample" or _top is not None):
@@ -183,7 +188,7 @@ class MatchingSampler:
                     node_score, cell_score = scores[k]
                     link_score = cell_score[graph.links]
             level = self.level(cx, graph, node_score, link_score, mode, probabilities, generator,
-                               _shared_copies=shared_copies, _trees=trees)
+                               _shared_copies=shared_copies, _trees=trees, capture_replay=capture_replay)
             graphs[k], parents[k], levels[k] = graph, level.parent, level
             if k >= 2:
                 used[k] = used_links(graph, level.parent, cx.num_cells[k - 1])
@@ -225,11 +230,14 @@ class MatchingSampler:
         *,
         _shared_copies: int = 1,
         _trees: dict[int, tuple[Tensor, Tensor]] | None = None,
+        capture_replay: bool = False,
     ) -> ForestLevel:
         """One level with scores over node cells and graph.links.
 
         Internally, the repeated first level supplies scores over the original batch.
         """
+        if capture_replay and _shared_copies != 1:
+            raise ValueError("score replay requires a single trajectory")
         g, device, B = graph, cx.device, cx.num_graphs
         paired = probabilities in ("rb", "mc")
         if paired and (mode != "sample" or _shared_copies != 1):
@@ -319,6 +327,14 @@ class MatchingSampler:
             aux_root = nodes if probabilities == "rb" else None
 
         level = ForestLevel(g, parent, node_cell, root, rounds, count)
+        blocks = None
+        if capture_replay:
+            # The exact main-history state, before any probability-path early exit.
+            # Paired rb/mc shares these scores with the auxiliary draw but only
+            # the main forest determines the next level's topology.
+            blocks = _Blocks.for_links(count[:batch], host[:batch], base_graph, x, y, split)
+            level.conditional_scores = ConditionalScoreState(
+                g, node_cell, base_graph, x, y, interior, batch, blocks, a.detach(), b.detach())
         if paired:
             level.score_delta = score_difference(logw, choice, auxiliary, aux_root, node_graph, B).to(node_score.dtype)
             return level
@@ -335,7 +351,8 @@ class MatchingSampler:
             if probabilities == "rloo":
                 return level
 
-        blocks = _Blocks.for_links(count[:batch], host[:batch], base_graph, x, y, split)
+        if blocks is None:
+            blocks = _Blocks.for_links(count[:batch], host[:batch], base_graph, x, y, split)
         if omit_normalizer:  # the shared matrix is only needed for a detached diagnostic
             a, b = a.detach(), b.detach()
         wa, wb = a.exp(), b.exp()
@@ -665,10 +682,12 @@ class ForestLevel:
                         being in the tree of its root, or being in an o-tree.
         log_q_link:     (L,) the same for each link: unused, used in the tree of its root, or
                         used in an o-tree.
+        conditional_scores: detached score replay state when explicitly requested, else None.
     """
 
     __slots__ = ("graph", "parent", "node_cell", "root", "rounds", "num_nodes", "log_prob", "entropy",
-                 "expected_roots", "root_prob", "link_prob", "log_q_node", "log_q_link", "selected_score", "score_delta")
+                 "expected_roots", "root_prob", "link_prob", "log_q_node", "log_q_link", "selected_score", "score_delta",
+                 "conditional_scores")
 
     def __init__(self, graph, parent, node_cell, root, rounds, num_nodes, log_prob=None, entropy=None,
                  expected_roots=None, root_prob=None, link_prob=None, log_q_node=None, log_q_link=None) -> None:
@@ -681,6 +700,7 @@ class ForestLevel:
         self.log_prob = log_prob
         self.selected_score = None
         self.score_delta = None
+        self.conditional_scores = None
         self.entropy = entropy
         self.expected_roots = expected_roots
         self.root_prob = root_prob
@@ -735,9 +755,11 @@ class MatchingSample:
                      gates: exp(log_routing). Straight-through (magic-box) gates:
                      exp(log_routing - log_routing.detach()), equal to 1 in the forward pass.
                      None without probabilities.
+        score_replay: optional scorer-only replay, attached by EmpoolLayer on request.
     """
 
-    __slots__ = ("matching", "levels", "log_prob", "entropy", "log_routing", "rloo_score", "rloo_copies", "score_delta")
+    __slots__ = ("matching", "levels", "log_prob", "entropy", "log_routing", "rloo_score", "rloo_copies",
+                 "score_delta", "score_replay")
 
     def __init__(self, matching, levels, log_prob, entropy, log_routing, *,
                  rloo_score=None, rloo_copies=None, score_delta=None) -> None:
@@ -749,6 +771,7 @@ class MatchingSample:
         self.rloo_score = rloo_score
         self.rloo_copies = rloo_copies
         self.score_delta = score_delta
+        self.score_replay = None
 
     def __repr__(self) -> str:
         rounds = {k: lv.rounds for k, lv in self.levels.items()}

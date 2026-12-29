@@ -30,6 +30,7 @@ from .OneSample import OneSampleMode
 from .PairingGraph import PairingRule
 from .Reduction import reduce
 from .Scorer import ScoreMode, Scorer
+from .ScoreReplay import ScoreReplay
 
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
 Inputs = Union[Sequence[Optional[Tensor]], Mapping[int, Optional[Tensor]]]
@@ -101,6 +102,7 @@ class EmpoolLayer(nn.Module):
         generator: Optional[torch.Generator] = None,
         *,
         copies: int = 1,
+        capture_replay: bool = False,
     ) -> tuple[MuLefschetzComplex, dict[int, Tensor], MatchingSample]:
         if mode is None:
             mode = "sample" if self.training else "map"
@@ -108,6 +110,9 @@ class EmpoolLayer(nn.Module):
             probabilities = (self.training and self.learn_scores) or self.gate != "none"
         if copies < 1:
             raise ValueError("copies must be at least 1")
+        if capture_replay and copies != 1:
+            raise ValueError("score replay requires a single trajectory")
+        capture_replay = capture_replay and self.learn_scores
         if probabilities in ("rb", "mc") and (self.gate != "none" or mode != "sample" or copies != 1):
             raise ValueError("rb and mc require one ungated sampled trajectory")
         if probabilities in ("rloo", "rloo_entropy") and (self.gate != "none" or mode != "sample"):
@@ -117,7 +122,11 @@ class EmpoolLayer(nn.Module):
             top = self.sampler.repeat_top(cx, self.scorer.bind(h), copies)
             cx = cx.repeat(copies)
             h = [h[k].repeat(copies, 1) for k in range(cx.dim + 1)]
-        sample = self.sampler(cx, self.scorer.bind(h), mode, probabilities, generator, _top=top)
+        sample = self.sampler(cx, self.scorer.bind(h), mode, probabilities, generator, _top=top,
+                              capture_replay=capture_replay)
+        if capture_replay:
+            states = [lv.conditional_scores for lv in sample.levels.values() if lv.conditional_scores is not None]
+            sample.score_replay = ScoreReplay(self.scorer, self.sampler, h, states, cx.num_graphs)
         reduction = reduce(sample.matching)
         return reduction.complex, self.pool(reduction, h, sample.log_routing), sample
 
@@ -265,6 +274,7 @@ class EmpoolNet(nn.Module):
         generator: Optional[torch.Generator] = None,
         *,
         require_probabilities: ProbabilityRequest = False,
+        capture_replay: bool = False,
     ) -> Output:
         """Return copy-major predictions and per-layer samples for the k-cell inputs x[k].
 
@@ -272,9 +282,13 @@ class EmpoolNet(nn.Module):
         the ungated score-function terms; "rloo_entropy" also measures detached entropy.
         "rb" and "mc" request a single trajectory with auxiliary score differences.
         By default each layer computes the statistics its estimator or gates need.
+        capture_replay attaches detached conditional scorer states to learned pools,
+        for a single trajectory. It does not change predictions or the loss.
         """
         if copies < 1:
             raise ValueError("copies must be at least 1")
+        if capture_replay and copies != 1:
+            raise ValueError("score replay requires a single trajectory")
         if cx.dim != self.dim:
             raise ValueError(f"complex of dimension {cx.dim}, model built for {self.dim}")
         h = self.encoder(cx, self.embed(cx, x))
@@ -294,7 +308,7 @@ class EmpoolNet(nn.Module):
         for i, block in enumerate(self.blocks):
             if self.pools:
                 cx, h, sample = self.pools[i](cx, h, mode, probabilities=probabilities, generator=generator,
-                                              copies=copies if i == 0 else 1)
+                                              copies=copies if i == 0 else 1, capture_replay=capture_replay)
                 samples.append(sample)
                 if self.message_passing != "cellular":
                     # The first sample contains the repeated original batch.
