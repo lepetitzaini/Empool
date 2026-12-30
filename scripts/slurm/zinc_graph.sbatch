@@ -17,11 +17,12 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 NVIDIA_TF32_OVERRIDE=0
 root=${1:?use submit_zinc_graph.sh}
 export EMPOOL_GRAPH_SNAPSHOT=${2:?missing revision}
+shift 2
 tmp=$(mktemp -d "${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/empool-graph.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-git archive "$EMPOOL_GRAPH_SNAPSHOT" src scripts/graph_benchmark.py configs/benchmarks/zinc-graph-v1.json |
+git archive "$EMPOOL_GRAPH_SNAPSHOT" src scripts/graph_benchmark.py configs/benchmarks |
     tar -x -C "$tmp"
 echo "commit=$EMPOOL_GRAPH_SNAPSHOT host=$(hostname) task=$SLURM_ARRAY_TASK_ID"
-.venv/bin/python "$tmp/scripts/graph_benchmark.py" run --index "$SLURM_ARRAY_TASK_ID" \
+.venv/bin/python "$tmp/scripts/graph_benchmark.py" run "$@" --index "$SLURM_ARRAY_TASK_ID" \
     --root "$root" --data-root "$PWD/data" --device cuda
-.venv/bin/python "$tmp/scripts/graph_benchmark.py" status --root "$root"
+.venv/bin/python "$tmp/scripts/graph_benchmark.py" status "$@" --root "$root"

@@ -33,6 +33,7 @@ def data():
 @pytest.fixture
 def spec():
     value = CLI["read"](CLI["SPEC"])
+    value["dense_methods"] = CLI["read"](CLI["DENSE_SPEC"])
     value["backbone"]["channels"] = 8
     value["training"].update(epochs=3, batch_size=4)
     return value
@@ -59,7 +60,7 @@ def test_paired_initialization_and_orders(data, spec):
     tr.deterministic_device("cpu")
     digests = []
     for seed in spec["seeds"]:
-        models = [tr.build_model(data.info, spec, method, seed) for method in CLI["METHODS"]]
+        models = [tr.build_model(data.info, spec, method, seed) for method in CLI["METHODS"] + CLI["DENSE_METHODS"]]
         shared = {tr.state_digest(m, shared=True) for m in models}
         assert len(shared) == 1
         digests.append(shared.pop())
@@ -72,7 +73,7 @@ def test_paired_initialization_and_orders(data, spec):
     assert not torch.equal(order, tr.epoch_order(ids, 1, 1))
 
 
-@pytest.mark.parametrize("method", CLI["METHODS"])
+@pytest.mark.parametrize("method", CLI["METHODS"] + CLI["DENSE_METHODS"])
 def test_resume_matches_uninterrupted_and_test_once(tmp_path, data, spec, method, monkeypatch):
     device = tr.deterministic_device("cpu")
     args = (data, spec, method, 1, device)
@@ -103,6 +104,15 @@ def test_resume_matches_uninterrupted_and_test_once(tmp_path, data, spec, method
     assert rows == other and len(rows) == 3
     assert rows[0]["train"]["graphs"] == 6
     assert rows[0]["train"]["nodes"][0] == 27
+    if method in CLI["DENSE_METHODS"]:
+        weights = spec["dense_methods"][method]["weights"]
+        for row in rows:
+            train = row["train"]
+            assert train["nodes"] == [27, 15, 9]
+            assert "objective" not in row["val"]
+            assert len(train["aux_losses"]) == 4
+            penalty = sum(weights[k.split(".")[1]] * v for k, v in train["aux_losses"].items())
+            assert train["objective"] == pytest.approx(train["mae"] + penalty)
     best = min(rows, key=lambda row: row["val"]["mae"])
     assert baseline["best_epoch"] == best["epoch"]
     assert (folder / "best.pt").exists()
@@ -143,5 +153,32 @@ def test_cuda_repeated_steps(data, spec):
     device = tr.deterministic_device("cuda")
     assert torch.are_deterministic_algorithms_enabled()
     assert not torch.is_deterministic_algorithms_warn_only_enabled()
-    for method in CLI["METHODS"]:
+    for method in CLI["METHODS"] + CLI["DENSE_METHODS"]:
         tr.smoke(data, spec, method, 0, device)
+
+
+def test_separate_dense_plan_and_aggregate(tmp_path):
+    spec = CLI["read"](CLI["SPEC"])
+    dense = CLI["read"](CLI["DENSE_SPEC"])
+    sparse = CLI["plan_for"](spec, "rev")
+    plan = CLI["plan_for"](spec, "rev", dense)
+    assert "dense_methods" not in sparse["spec"]
+    assert plan["spec"] == {**spec, "dense_methods": dense}
+    assert plan["cases"] == [dict(method=m, seed=s) for s in range(4)
+                             for m in ("diffpool", "mincut")]
+    assert len(CLI["collect"](tmp_path, plan)) == 8
+    with (tmp_path / "aggregate.csv").open() as f:
+        assert [r["method"] for r in csv.DictReader(f)] == ["diffpool", "mincut"]
+
+
+@pytest.mark.parametrize("method", CLI["DENSE_METHODS"])
+def test_dense_penalties_change_pool_update_only_during_training(data, spec, method):
+    device = tr.deterministic_device("cpu")
+    model = tr.build_model(data.info, spec, method, 0)
+    plain = tr.build_model(data.info, spec, method, 0)
+    plain.aux_weights = dict.fromkeys(model.aux_weights, 0.)
+    args = data.store, data.splits["train"], 6, device
+    assert tr._epoch(model, *args) == tr._epoch(plain, *args)
+    for net in (model, plain):
+        tr._epoch(net, *args, torch.optim.SGD(net.parameters(), lr=0.1))
+    assert any(not torch.equal(a, b) for a, b in zip(model.pools.parameters(), plain.pools.parameters()))

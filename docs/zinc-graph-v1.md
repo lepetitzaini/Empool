@@ -148,5 +148,58 @@ task refreshes the CSVs. Run status again after the array finishes.
   Per-epoch training seconds include batching and transfer. GPU memory is
   peak PyTorch allocation during training. Use isolated profiling for
   publication-quality efficiency comparisons. Zero-denominator retention
-  ratios are null. The trainer currently supports single-target MAE and
-  the four sparse/control methods only.
+  ratios are null. The trainer supports single-target MAE.
+
+## B-04 · Dense pooling extension
+
+The [dense config](../configs/benchmarks/zinc-graph-dense-v1.json) adds
+two methods to the frozen protocol. It inherits the graph inputs, official
+split, GCN, optimizer, batch size, schedule and seed order above. Each method
+has 125,233 trainable parameters, including the assignment convolutions.
+The dense plan has eight cases. Even indices run DiffPool, odd indices run
+MinCutPool, with seeds 0 to 3 in consecutive pairs.
+
+Each stage uses one independent GCNConv on the current embeddings to produce
+assignment logits. It adds an identity for messages only. The two heads have
+32 and 16 outputs, using a fixed 64-node input capacity. Larger inputs raise
+an error. For each graph with N current nodes, use the first ceil(N/2)
+columns and mask the remainder **before** row softmax. The capacity is not
+a target cluster count. Padding contributes no assignment mass. Compute
+SᵀX and SᵀAS on the disjoint graphs, summing parallel entries in A. Return
+active clusters and weighted edges to the shared GCN. This matches the
+nominal TopK and SAG node counts. It does not guarantee balanced clusters.
+
+- **DiffPool** retains the weighted diagonal. Use the Frobenius norm of
+  A − SSᵀ divided by N² and the mean node assignment entropy.
+- **MinCutPool** uses the negative trace ratio and the Frobenius distance
+  between the unit-normalized assignment Gram matrix and unit-normalized
+  identity over active columns. Use zero cut loss for zero-degree graphs.
+  Remove the pooled diagonal and symmetrically normalize before the next GCN.
+
+Compute each penalty per graph, then average over graphs. This follows
+individual unpadded PyG calls even for mixed graph sizes. The training
+objective adds both penalties at both stages to MAE with untuned unit
+coefficients. Log the raw terms in `aux_losses` and the total in
+`train.objective`. Selection, scheduling and reported scores use MAE alone.
+
+### Launching the eight dense cases
+
+After committing, run the smoke check on an interactive GPU. Then submit
+from the login node with `--dense` first and the same site flags as B-03.
+The example assumes PARTITION is set to the working GPU partition.
+
+```bash
+unset LD_LIBRARY_PATH LD_PRELOAD
+PYTHONHASHSEED=0 .venv/bin/python scripts/graph_benchmark.py smoke --dense
+# On the login node
+bash scripts/slurm/submit_zinc_graph.sh --dense -p "${PARTITION:?set GPU partition}"
+.venv/bin/python scripts/graph_benchmark.py status --dense
+```
+
+The default dense root is `runs/zinc-graph-dense-v1`. Keep it separate from
+the existing sparse array. The same `--dense` flag applies to `plan` and
+`run`. Each array has its own concurrency limit. If both are active, budget
+for their combined allocations. The config, seed digests, checkpoint files
+and CSVs follow the same layout. Before combining results, compare split
+and preprocessing hashes, runtime details, per-seed shared initialization
+and common epoch order hashes across roots. The commit IDs will differ.

@@ -1,0 +1,12 @@
+{
+  "diffpool": {
+    "max_nodes": 64,
+    "ratio": 0.5,
+    "weights": {"link": 1.0, "entropy": 1.0}
+  },
+  "mincut": {
+    "max_nodes": 64,
+    "ratio": 0.5,
+    "weights": {"cut": 1.0, "orthogonality": 1.0}
+  }
+}

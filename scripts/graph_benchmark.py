@@ -12,6 +12,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
+DENSE_SPEC = SPEC.with_name("zinc-graph-dense-v1.json")
+DENSE_METHODS = ("diffpool", "mincut")
 METHODS = ("identity", "topk", "sag", "edge")
 
 
@@ -19,13 +21,19 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def plan_for(spec, revision):
+def plan_for(spec, revision, dense=None):
     if (spec["protocol"] != "zinc-graph-v1" or spec["seeds"] != [0, 1, 2, 3]
             or set(spec["sparse_methods"]) != set(METHODS)
             or spec["data"] != dict(dataset="zinc", lifting="graph", split_protocol="official")):
         raise ValueError("expected frozen ZINC graph v1 protocol")
+    methods = METHODS
+    if dense is not None:
+        if set(dense) != set(DENSE_METHODS):
+            raise ValueError("expected DiffPool and MinCutPool")
+        spec = {**spec, "dense_methods": dense}
+        methods = DENSE_METHODS
     return dict(revision=revision, spec=spec,
-                cases=[dict(method=m, seed=s) for s in spec["seeds"] for m in METHODS])
+                cases=[dict(method=m, seed=s) for s in spec["seeds"] for m in methods])
 
 
 def collect(root, plan):
@@ -54,7 +62,7 @@ def collect(root, plan):
             rows.append(row)
             print(f"{i:2} {folder.name:12} {row['status']:8} epoch {row['epochs']:4} "
                   f"test MAE {row['test_mae']} {row['error']}")
-        for method in METHODS:
+        for method in dict.fromkeys(c["method"] for c in plan["cases"]):
             scores = [r["test_mae"] for r in rows if r["method"] == method and r["status"] == "done"]
             complete = len(scores) == len(plan["spec"]["seeds"])
             group = dict(method=method, completed=len(scores),
@@ -78,14 +86,17 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("plan", "status", "run", "smoke"):
         cmd = sub.add_parser(name)
+        cmd.add_argument("--dense", action="store_true", help="use the separate dense pooling suite")
         if name != "smoke":
-            cmd.add_argument("--root", type=Path, default=Path("runs/zinc-graph-v1"))
+            cmd.add_argument("--root", type=Path)
         if name in ("smoke", "run"):
             cmd.add_argument("--data-root", default="data")
             cmd.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
         if name == "run":
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
+    if args.action != "smoke" and args.root is None:
+        args.root = Path("runs") / (DENSE_SPEC.stem if args.dense else SPEC.stem)
     if args.action == "status":
         collect(args.root, read(args.root / "plan.json"))
         return
@@ -93,10 +104,10 @@ def main():
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if not os.environ.get("EMPOOL_GRAPH_SNAPSHOT") and args.action in ("run", "plan"):
         dirty = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src", "scripts/graph_benchmark.py",
-                                "configs/benchmarks/zinc-graph-v1.json"], cwd=ROOT)
+                                "configs/benchmarks"], cwd=ROOT)
         if dirty.returncode:
             parser.error("commit benchmark changes before creating or running a plan")
-    plan = plan_for(read(SPEC), revision)
+    plan = plan_for(read(SPEC), revision, read(DENSE_SPEC) if args.dense else None)
     spec = plan["spec"]
     if args.action == "plan":
         from filelock import FileLock
@@ -131,7 +142,7 @@ def main():
         raise ValueError("unexpected ZINC graph cache or splits")
     if args.action == "smoke":
         shared = set()
-        for method in METHODS:
+        for method in (DENSE_METHODS if args.dense else METHODS):
             check = smoke(data, spec, method, 0, device)
             shared.add(check["initial_shared"])
             print(method, "PASS", check["updated"], flush=True)

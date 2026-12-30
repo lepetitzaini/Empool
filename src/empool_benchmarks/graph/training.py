@@ -18,6 +18,7 @@ from filelock import FileLock
 from Lefschetz.data.audit import preprocessing_sha256
 from Lefschetz.data.cache import atomic_path
 from .backbone import GCNBackbone
+from .dense import make_dense_pools
 from .sparse import make_sparse_pools
 
 
@@ -51,10 +52,20 @@ def build_model(info, spec, method, seed):
     # common stream AFTER constructing them so every shared tensor is paired.
     opts = spec["backbone"]
     _seed(1_000_000_000 + seed)
-    pools = make_sparse_pools(method, opts["channels"], spec["stages"],
-                              **spec["sparse_methods"][method])
+    if method in spec.get("dense_methods", {}):
+        cfg = spec["dense_methods"][method]
+        pools = make_dense_pools(method, opts["channels"], spec["stages"],
+                                 max_nodes=cfg["max_nodes"], ratio=cfg["ratio"])
+    else:
+        pools = make_sparse_pools(method, opts["channels"], spec["stages"],
+                                  **spec["sparse_methods"][method])
     _seed(seed)
-    return GCNBackbone(info.in_channels[0], info.out_channels, pools, **opts)
+    model = GCNBackbone(info.in_channels[0], info.out_channels, pools, **opts)
+    weights = spec.get("dense_methods", {}).get(method, {}).get("weights", {})
+    if any(not math.isfinite(w) or w < 0 for w in weights.values()):
+        raise ValueError("invalid auxiliary loss weight")
+    model.aux_weights = {f"pool{i}.{name}": w for i in range(len(pools)) for name, w in weights.items()}
+    return model
 
 
 def state_digest(model, *, shared=False):
@@ -77,6 +88,8 @@ def epoch_order(ids, seed, epoch):
 def _epoch(model, store, ids, batch_size, device, optimizer=None):
     model.train(optimizer is not None)
     total = torch.zeros((), dtype=torch.float64, device=device)
+    weights = getattr(model, "aux_weights", {})
+    auxiliary = {key: torch.zeros_like(total) for key in weights}
     counts = [[0, 0] for _ in range(1 + len(model.pools))]
     with torch.set_grad_enabled(optimizer is not None):
         for indices in ids.split(batch_size):
@@ -84,13 +97,17 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None):
             if optimizer is not None:
                 optimizer.zero_grad(set_to_none=True)
             out = model(batch)
-            if out.aux_losses or any(s is not None for s in out.samples):
-                raise ValueError("this protocol has no auxiliary or stochastic objective")
+            if out.aux_losses.keys() != weights.keys() or any(s is not None for s in out.samples):
+                raise ValueError("unexpected auxiliary or stochastic objective")
             if out.prediction.shape != batch.y.shape:
                 raise ValueError("prediction/target shape mismatch")
             errors = (out.prediction - batch.y).abs()
+            objective = errors.mean()
+            for key, loss in out.aux_losses.items():
+                auxiliary[key] += loss.detach().double() * len(indices)
+                objective = objective + weights[key] * loss
             if optimizer is not None:
-                errors.mean().backward()
+                objective.backward()
                 optimizer.step()
             total += errors.detach().double().sum()
             for acc, (nodes, edges) in zip(counts, out.sizes):
@@ -100,6 +117,13 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None):
     if not math.isfinite(mae):
         raise FloatingPointError("non-finite MAE")
     result = {"mae": mae, "graphs": len(ids)}
+    if weights:
+        means = {key: value.item() / len(ids) for key, value in auxiliary.items()}
+        result["aux_losses"] = means
+        if optimizer is not None:
+            result["objective"] = mae + sum(weights[k] * v for k, v in means.items())
+        if not all(math.isfinite(v) for v in means.values()):
+            raise FloatingPointError("non-finite auxiliary loss")
     for j, key in enumerate(("nodes", "arcs")):
         values = [row[j] for row in counts]
         result[key] = values
