@@ -67,3 +67,86 @@ The schedule and split follow the ZINC conventions of
 [Dwivedi et al., Appendix C.1](https://jmlr.org/papers/v24/22-0567.html).
 The common GCN, vertex-only inputs, pooling stages and checkpoint rule are
 choices for this study.
+
+## Running the 16 cases
+
+Install the locked CUDA environment with the data extra. Work from the
+repository root in a committed checkout. Prepare the graph cache once if
+compute nodes lack network access. The ring cache alone is insufficient.
+
+```bash
+unset LD_LIBRARY_PATH LD_PRELOAD
+.venv/bin/python scripts/prepare_data.py configs/zinc.yaml lifting=graph
+# On an interactive GPU, verify all four operators without writing results.
+PYTHONHASHSEED=0 .venv/bin/python scripts/graph_benchmark.py smoke
+```
+
+Submit from the login node. The wrapper calls sbatch and forwards account,
+partition, GPU type and wall-time flags. For example, if your account and
+partition are set by default, run
+
+```bash
+bash scripts/slurm/submit_zinc_graph.sh
+squeue -u "$USER"
+.venv/bin/python scripts/graph_benchmark.py status
+```
+
+Each array index runs one (seed, method) on one allocated GPU. The default
+limit is two simultaneous allocations, with a six-hour limit **per case**.
+Use a homogeneous GPU partition, with whole GPUs assigned exclusively to
+tasks. Set `MAX_PARALLEL=1` for a single GPU quota. Increase the limit only
+within your allocation policy. Queue delays and resource contention determine
+the wall-time benefit. The scripts never start multiple training processes on
+the same allocated device. They do not set CUDA_VISIBLE_DEVICES.
+
+The order within each seed is identity, topk, sag, edge. Indices 0–3 use
+seed 0, 4–7 seed 1, 8–11 seed 2 and 12–15 seed 3. The wrapper creates
+`runs/zinc-graph-v1/plan.json` and pins the submitted Git revision. Each
+worker extracts that revision into job-local scratch, using the checkout's
+shared data cache and virtual environment. Keep the Git objects and environment
+available. A changed commit, runtime, GPU model or data hash cannot be mixed
+into the same result set. For a new study use a new `BENCH_ROOT` and pass
+the same directory to `status --root`. To resume use the original revision.
+
+```bash
+# Retry e.g. array indices 3 and 7 after their previous tasks have stopped.
+CASES=3,7 MAX_PARALLEL=1 bash scripts/slurm/submit_zinc_graph.sh --time=10:00:00
+# To run just one case directly in an existing GPU allocation
+PYTHONHASHSEED=0 .venv/bin/python scripts/graph_benchmark.py plan
+PYTHONHASHSEED=0 .venv/bin/python scripts/graph_benchmark.py run --index 0
+```
+
+For scheduler failures or timeouts, check `sacct` and the files in
+`runs/slurm/zinc-graph-<array job id>_<index>.{out,err}`. The local status
+command reads files only. Pending means no training log yet and partial
+means an incomplete run, which may still be running. Each successful array
+task refreshes the CSVs. Run status again after the array finishes.
+
+## Reproducibility and artifacts
+
+- Pool construction and shared initialization use independent seeds.
+  The trainer resets the backbone seed after pool construction and checks
+  its initial tensor digest across methods for every seed. Training batches
+  come from a dedicated CPU permutation seeded by `1000003 * seed + epoch`
+  (one-based epochs). RNGs are reset at each epoch boundary. The metrics
+  include a hash of the actual ordered sample IDs for paired checks.
+- The launcher fixes the Python hash seed and limits CPU threading. Workers
+  seed Python, NumPy and PyTorch, enable strict deterministic algorithms,
+  disable TF32 and cuDNN autotuning, and set the cuBLAS workspace before
+  CUDA initialization. Unsupported operations raise errors. Each new or
+  resumed run first repeats two updates and one validation batch twice
+  from scratch and compares metrics and model digests exactly. These checks
+  use no test examples. The check is a short reproducibility probe, not a
+  guarantee across hardware, library versions or all training trajectories.
+- Each method-seed directory has config and smoke records, metrics.jsonl,
+  last.pt and, at completion, best.pt and summary.json. last.pt atomically
+  stores the current model, optimizer, scheduler, history and best snapshot.
+  Interrupted epochs are replayed. Completed cases are skipped. A failed
+  fit writes failure.json. Inspect Slurm logs for errors before fit starts.
+- results.csv lists all 16 cases. aggregate.csv publishes mean and sample
+  standard deviation only for methods with all four seeds complete.
+  Per-epoch training seconds include batching and transfer. GPU memory is
+  peak PyTorch allocation during training. Use isolated profiling for
+  publication-quality efficiency comparisons. Zero-denominator retention
+  ratios are null. The trainer currently supports single-target MAE and
+  the four sparse/control methods only.

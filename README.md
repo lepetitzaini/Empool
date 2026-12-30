@@ -711,6 +711,8 @@ timing after checking the operators to avoid additional CUDA synchronizations.
 ### Sparse baselines on ZINC-12k
 
 The [frozen Q1.1 protocol](docs/zinc-graph-v1.md) covers the graph suite.
+See [running the 16 cases](docs/zinc-graph-v1.md#running-the-16-cases)
+for deterministic training, verification, Slurm arrays and resumption.
 Load the benchmark specification with JSON. The following example builds
 one model and runs a forward pass from the repository root.
 
