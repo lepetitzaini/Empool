@@ -241,3 +241,62 @@ bash scripts/slurm/submit_zinc_graph.sh --asap -p "${PARTITION:?set GPU partitio
 The interactive check compares the shared initialization with the identity
 control and repeats the ASAP updates under strict determinism. Check the
 same hashes across suites as in B-04 before combining the CSVs.
+
+## B-06 · SpreadEdgePool
+
+The [SpreadEdgePool config](../configs/benchmarks/zinc-graph-spread-v1.json)
+inherits the original graph split, atom inputs, paired initialization, GCN,
+training schedule and selection rule. The method has no learned pooling
+parameters or auxiliary losses. The expected total is 119,041 parameters.
+
+### Contraction and aggregation
+
+Follow Algorithm 1 of [Limbeck et al. (NeurIPS 2025)](https://proceedings.neurips.cc/paper_files/paper/2025/hash/e76c24095f4f6fcd77a2e594062085a9-Abstract-Conference.html)
+and the one-step diffusion metric and unit scale in the
+[authors' implementation](https://github.com/aidos-lab/mag_edge_pool/tree/e5af8bd15a638014126eb79fd22f15db195dd32d).
+Use the full spread change for every candidate edge, with no distance
+approximation. For a connected component, form the symmetric normalized
+Laplacian L. The Euclidean distances between its rows equal those between
+the rows of U diag(λ) because the remaining factor Uᵀ is orthogonal.
+Compute spread as the sum over vertices i of 1 / Σⱼ exp(−dᵢⱼ).
+Score each edge by the absolute change after contracting that edge alone.
+Other components cancel. Isolated vertices survive.
+
+Select the lowest-scoring available edge, excluding both endpoints for
+the rest of that round. Break near ties with a private random stream
+keyed by run seed, dataset ID and stage. Use the reference tolerances
+of 1e-8 relative and 1e-12 absolute. At each of the two stages target
+ceil(N/2) vertices per graph to match TopK, SAG and ASAP. Follow the
+paper's rescoring rule when a matching falls short, even at ratio 0.5.
+The reference code's single-pass branch can stop earlier. Stop when
+the target is reached or no non-loop edge remains.
+
+Use simple undirected graphs for scoring. At each stage, average all
+features assigned to the same final cluster, then remap and coalesce
+the input arcs, retaining quotient loops as in the released PyTorch
+layer. Graphs larger than 64 vertices are outside this ZINC configuration.
+
+### Running the four cases
+
+Use `--spread` with `plan`, `smoke`, `run` and `status`. The default
+root is `runs/zinc-graph-spread-v1`. The four array indices equal seeds
+0 through 3. Commit before submission and leave BENCH_ROOT and CASES
+unset for a fresh array.
+
+```bash
+# Interactive GPU
+unset LD_LIBRARY_PATH LD_PRELOAD
+PYTHONHASHSEED=0 .venv/bin/python scripts/graph_benchmark.py smoke --spread
+# Login node, after smoke succeeds
+bash scripts/slurm/submit_zinc_graph.sh --spread -p "${PARTITION:?set GPU partition}"
+.venv/bin/python scripts/graph_benchmark.py status --spread
+```
+
+The interactive smoke check rebuilds assignments for its small subset
+in both trials. Each full run precomputes both stages on CPU once per
+seed using only graph incidence. Keep `spread.pt` with the checkpoints.
+On resume, the trainer checks the topology, revision, seed, options and
+assignment digest. The per-run `spread.json` records the digest and
+precomputation seconds. Account for this one-time cost separately from
+epoch timing in any efficiency comparison. Verify the shared protocol
+hashes as in B-04 before combining results.

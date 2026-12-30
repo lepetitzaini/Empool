@@ -20,6 +20,7 @@ from Lefschetz.data.cache import atomic_path
 from .backbone import GCNBackbone
 from .dense import make_dense_pools
 from .sparse import make_sparse_pools
+from .spread import SpreadEdgePool, prepare_spread
 
 
 def deterministic_device(name):
@@ -47,12 +48,16 @@ def _seed(value):
     torch.manual_seed(value)  # CPU and all visible CUDA devices
 
 
-def build_model(info, spec, method, seed):
+def build_model(info, spec, method, seed, *, assignments=None):
     # Pool constructors draw different numbers of random values. Reset the
     # common stream AFTER constructing them so every shared tensor is paired.
     opts = spec["backbone"]
     _seed(1_000_000_000 + seed)
-    if method in spec.get("dense_methods", {}):
+    if method == "spread":
+        if assignments is None or len(assignments) != spec["stages"]:
+            raise ValueError("SpreadEdgePool needs one assignment table per stage")
+        pools = [SpreadEdgePool(table) for table in assignments]
+    elif method in spec.get("dense_methods", {}):
         cfg = spec["dense_methods"][method]
         pools = make_dense_pools(method, opts["channels"], spec["stages"],
                                  max_nodes=cfg["max_nodes"], ratio=cfg["ratio"])
@@ -137,19 +142,28 @@ def _optimizer(model, train):
                             foreach=False, fused=False)
 
 
-def smoke(data, spec, method, seed, device):
+def smoke(data, spec, method, seed, device, *, assignments=None):
     """Repeat two training steps and a validation batch from fresh initializations."""
     train = spec["training"]
     n = train["batch_size"]
     order = epoch_order(data.splits["train"], seed, 1)[:2 * n]
+    validation = data.splits["val"][:n]
 
     def trial():
-        model = build_model(data.info, spec, method, seed).to(device)
+        tables = assignments
+        if method == "spread" and tables is None:
+            tables = prepare_spread(data.store, seed, spec["stages"], **spec["spread"],
+                                    ids=torch.cat((order, validation)))
+        model = build_model(data.info, spec, method, seed, assignments=tables).to(device)
         before = state_digest(model, shared=True)
         _seed(2_000_000_000 + seed * 1_000_003 + 1)
         metrics = _epoch(model, data.store, order, n, device, _optimizer(model, train))
-        val = _epoch(model, data.store, data.splits["val"][:n], n, device)
-        return dict(initial_shared=before, updated=state_digest(model), train=metrics, val=val)
+        val = _epoch(model, data.store, validation, n, device)
+        result = dict(initial_shared=before, updated=state_digest(model), train=metrics, val=val)
+        if method == "spread":
+            checked = torch.cat((order, validation))
+            result["spread_subset_sha256"] = _digest_tensors(t[checked] for t in tables)
+        return result
 
     first = trial()
     if first != trial():
@@ -165,6 +179,35 @@ def _json(path, value):
 def _save(path, obj):
     with atomic_path(path) as tmp:
         torch.save(obj, tmp)
+
+
+def _digest_tensors(tensors):
+    digest = hashlib.sha256()
+    for t in tensors:
+        digest.update(str((t.dtype, tuple(t.shape))).encode())
+        digest.update(t.numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _spread_cache(folder, store, spec, seed, revision):
+    """Called under the per-run lock. Never reuse a hierarchy on changed topology."""
+    path = folder / "spread.pt"
+    inputs = dict(seed=seed, revision=revision, stages=spec["stages"], options=spec["spread"],
+                  topology_sha256=_digest_tensors((store.num_cells, store.inc_ptr[1], store.mu_index[1])))
+    if path.exists():
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        tables = saved["tables"]
+        if saved["inputs"] != inputs or saved["sha256"] != _digest_tensors(tables):
+            raise ValueError("SpreadEdgePool cache mismatch")
+    else:
+        print(f"Precomputing SpreadEdgePool for {len(store)} graphs, seed {seed}", flush=True)
+        start = time.perf_counter()
+        tables = prepare_spread(store, seed, spec["stages"], **spec["spread"])
+        saved = dict(inputs=inputs, tables=tables, seconds=time.perf_counter() - start,
+                     sha256=_digest_tensors(tables))
+        _save(path, saved)
+    _json(folder / "spread.json", {k: v for k, v in saved.items() if k != "tables"})
+    return tables, saved["sha256"]
 
 
 def _bind(path, expected):
@@ -206,7 +249,11 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
                   preprocessing_sha256=preprocessing_sha256(data))
     with FileLock(str(root / ".environment.lock")):
         _bind(root / "environment.json", common)
-    model = build_model(data.info, spec, method, seed).to(device)
+    assignments = None
+    if method == "spread":
+        assignments, digest = _spread_cache(folder, data.store, spec, seed, revision)
+        common = dict(common, spread_sha256=digest)
+    model = build_model(data.info, spec, method, seed, assignments=assignments).to(device)
     config = dict(**common, method=method, seed=seed, initial_shared=state_digest(model, shared=True),
                   parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
     with FileLock(str(root / ".environment.lock")):
@@ -217,7 +264,7 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     if summary.exists():
         return json.loads(summary.read_text(encoding="utf-8"))
     if verify:
-        check = smoke(data, spec, method, seed, device)
+        check = smoke(data, spec, method, seed, device, assignments=assignments)
         _json(folder / "smoke.json", check)
         print(f"{folder.name} deterministic smoke passed", flush=True)
     model.validate = not verify  # avoid validation syncs only after a successful smoke

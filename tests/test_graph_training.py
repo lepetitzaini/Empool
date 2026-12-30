@@ -17,7 +17,7 @@ from empool_benchmarks.graph import training as tr
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[1]
 CLI = runpy.run_path(str(ROOT / "scripts/graph_benchmark.py"))
-ALL_METHODS = CLI["METHODS"] + CLI["DENSE_METHODS"] + ("asap",)
+ALL_METHODS = CLI["METHODS"] + CLI["DENSE_METHODS"] + ("asap", "spread")
 
 
 @pytest.fixture
@@ -36,6 +36,7 @@ def spec():
     value = CLI["read"](CLI["SPEC"])
     value["dense_methods"] = CLI["read"](CLI["DENSE_SPEC"])
     value["sparse_methods"].update(CLI["read"](CLI["ASAP_SPEC"]))
+    value.update(CLI["read"](CLI["SPREAD_SPEC"]))
     value["backbone"]["channels"] = 8
     value["training"].update(epochs=3, batch_size=4)
     return value
@@ -62,7 +63,9 @@ def test_paired_initialization_and_orders(data, spec):
     tr.deterministic_device("cpu")
     digests = []
     for seed in spec["seeds"]:
-        models = [tr.build_model(data.info, spec, method, seed) for method in ALL_METHODS]
+        tables = tr.prepare_spread(data.store, seed, spec["stages"], **spec["spread"])
+        models = [tr.build_model(data.info, spec, method, seed, assignments=tables)
+                  for method in ALL_METHODS]
         shared = {tr.state_digest(m, shared=True) for m in models}
         assert len(shared) == 1
         digests.append(shared.pop())
@@ -106,7 +109,7 @@ def test_resume_matches_uninterrupted_and_test_once(tmp_path, data, spec, method
     assert rows == other and len(rows) == 3
     assert rows[0]["train"]["graphs"] == 6
     assert rows[0]["train"]["nodes"][0] == 27
-    if method == "asap":
+    if method in ("asap", "spread"):
         for row in rows:
             assert row["train"]["nodes"] == [27, 15, 9]
             assert "aux_losses" not in row["train"]
@@ -205,3 +208,43 @@ def test_asap_plan_and_paired_backbone(tmp_path, data):
     identity = tr.build_model(data.info, base, "identity", 0)
     assert tr.state_digest(model, shared=True) == tr.state_digest(identity, shared=True)
     assert sum(p.numel() for p in model.parameters() if p.requires_grad) == 153353
+
+
+def test_spread_plan_and_subset_replay(tmp_path, data):
+    base = CLI["read"](CLI["SPEC"])
+    extension = CLI["read"](CLI["SPREAD_SPEC"])
+    plan = CLI["plan_for"](base, "rev", spread=extension)
+    assert base == CLI["read"](CLI["SPEC"])
+    assert plan["cases"] == [dict(method="spread", seed=s) for s in range(4)]
+    assert len(CLI["collect"](tmp_path, plan)) == 4
+    with pytest.raises(ValueError, match="separate"):
+        CLI["plan_for"](base, "rev", asap=CLI["read"](CLI["ASAP_SPEC"]), spread=extension)
+    spec = plan["spec"]
+    options = spec["spread"]
+    assert options == {"ratio": 0.5, "max_nodes": 64}
+    rng = random.getstate()
+    full = tr.prepare_spread(data.store, 0, 2, **options)
+    ids = torch.tensor([6, 5, 1, 1])
+    partial = tr.prepare_spread(data.store, 0, 2, ids=ids, **options)
+    assert random.getstate() == rng
+    for a, b in zip(full, partial):
+        assert torch.equal(a[ids], b[ids]) and (b[0] == -1).all()
+    model = tr.build_model(data.info, spec, "spread", 0, assignments=full)
+    assert sum(p.numel() for p in model.parameters() if p.requires_grad) == 119041
+    assert not list(model.pools.parameters())
+
+
+def test_spread_cache_binding(tmp_path, data, spec, monkeypatch):
+    args = (tmp_path, data.store, spec, 2, "revision")
+    tables, digest = tr._spread_cache(*args)
+    assert json.loads((tmp_path / "spread.json").read_text())["sha256"] == digest
+    monkeypatch.setattr(tr, "prepare_spread", lambda *a, **kw: pytest.fail("unexpected recompute"))
+    again, same = tr._spread_cache(*args)
+    assert same == digest and all(torch.equal(a, b) for a, b in zip(tables, again))
+    with pytest.raises(ValueError, match="cache mismatch"):
+        tr._spread_cache(tmp_path, data.store, spec, 3, "revision")
+    saved = torch.load(tmp_path / "spread.pt", weights_only=True)
+    saved["tables"][0][0, 0] += 1
+    torch.save(saved, tmp_path / "spread.pt")
+    with pytest.raises(ValueError, match="cache mismatch"):
+        tr._spread_cache(*args)
