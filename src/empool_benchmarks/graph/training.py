@@ -1,4 +1,4 @@
-"""Paired graph regression runs. Each process owns a single method and seed."""
+"""Paired graph regression and classification runs, one case per process."""
 from __future__ import annotations
 
 import hashlib
@@ -17,6 +17,7 @@ from filelock import FileLock
 
 from Lefschetz.data.audit import preprocessing_sha256
 from Lefschetz.data.cache import atomic_path
+from ..graph_protocol import CLASSIFICATION, MAE, objective_for, run_name
 from .backbone import GCNBackbone
 from .dense import make_dense_pools
 from .sparse import make_sparse_pools
@@ -90,9 +91,32 @@ def epoch_order(ids, seed, epoch):
     return ids[torch.randperm(len(ids), generator=generator)]
 
 
-def _epoch(model, store, ids, batch_size, device, optimizer=None):
+def _task(data, spec):
+    info, train = data.info, spec["training"]
+    task = objective_for(spec)
+    if (train["optimizer"], train["scheduler"], train["eval_every"]) != ("adam", "plateau", 1):
+        raise ValueError("unsupported training protocol")
+    if (info.name != spec["data"]["dataset"] or info.dim != 1 or info.loss != task.loss
+            or info.metric != task.metric or info.higher_is_better != task.maximize):
+        raise ValueError("graph dataset and training protocol disagree")
+    if task == CLASSIFICATION:
+        if info.task != "multiclass" or info.out_channels < 2:
+            raise ValueError("expected multiclass logits")
+        y = data.store.y
+        if (y.shape != (len(data.store), 1) or y.dtype != torch.long
+                or y.min().item() < 0 or y.max().item() >= info.out_channels):
+            raise ValueError("expected one valid integer class per graph")
+    elif info.task != "regression" or info.out_channels != 1:
+        raise ValueError("expected a graph regression dataset with one target")
+    return task
+
+
+def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE):
+    if not len(ids):
+        raise ValueError("empty graph split")
     model.train(optimizer is not None)
     total = torch.zeros((), dtype=torch.float64, device=device)
+    correct = torch.zeros((), dtype=torch.long, device=device) if task == CLASSIFICATION else None
     weights = getattr(model, "aux_weights", {})
     auxiliary = {key: torch.zeros_like(total) for key in weights}
     counts = [[0, 0] for _ in range(1 + len(model.pools))]
@@ -104,9 +128,18 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None):
             out = model(batch)
             if out.aux_losses.keys() != weights.keys() or any(s is not None for s in out.samples):
                 raise ValueError("unexpected auxiliary or stochastic objective")
-            if out.prediction.shape != batch.y.shape:
-                raise ValueError("prediction/target shape mismatch")
-            errors = (out.prediction - batch.y).abs()
+            prediction = out.prediction
+            if task == CLASSIFICATION:
+                if (prediction.ndim != 2 or prediction.size(0) != len(indices)
+                        or prediction.size(1) < 2 or batch.y.shape != (len(indices), 1)):
+                    raise ValueError("expected [B,C] logits and [B,1] class indices")
+                # Per-graph cross-entropy. Keep the batch dimension even for a singleton.
+                errors = -prediction.log_softmax(dim=1).gather(1, batch.y).squeeze(1)
+                correct += (prediction.detach().argmax(dim=1) == batch.y[:, 0]).sum()
+            else:
+                if prediction.shape != batch.y.shape:
+                    raise ValueError("prediction/target shape mismatch")
+                errors = (prediction - batch.y).abs()
             objective = errors.mean()
             for key, loss in out.aux_losses.items():
                 auxiliary[key] += loss.detach().double() * len(indices)
@@ -118,15 +151,17 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None):
             for acc, (nodes, edges) in zip(counts, out.sizes):
                 acc[0] += nodes
                 acc[1] += edges
-    mae = total.item() / len(ids)  # single scalar target, includes the last short batch
-    if not math.isfinite(mae):
-        raise FloatingPointError("non-finite MAE")
-    result = {"mae": mae, "graphs": len(ids)}
+    mean_loss = total.item() / len(ids)  # weight graphs equally, including a short final batch
+    if not math.isfinite(mean_loss):
+        raise FloatingPointError(f"non-finite {task.monitor}")
+    result = {task.monitor: mean_loss, "graphs": len(ids)}
+    if correct is not None:
+        result["accuracy"] = correct.item() / len(ids)
     if weights:
         means = {key: value.item() / len(ids) for key, value in auxiliary.items()}
         result["aux_losses"] = means
         if optimizer is not None:
-            result["objective"] = mae + sum(weights[k] * v for k, v in means.items())
+            result["objective"] = mean_loss + sum(weights[k] * v for k, v in means.items())
         if not all(math.isfinite(v) for v in means.values()):
             raise FloatingPointError("non-finite auxiliary loss")
     for j, key in enumerate(("nodes", "arcs")):
@@ -144,6 +179,7 @@ def _optimizer(model, train):
 
 def smoke(data, spec, method, seed, device, *, assignments=None):
     """Repeat two training steps and a validation batch from fresh initializations."""
+    task = _task(data, spec)
     train = spec["training"]
     n = train["batch_size"]
     order = epoch_order(data.splits["train"], seed, 1)[:2 * n]
@@ -157,8 +193,8 @@ def smoke(data, spec, method, seed, device, *, assignments=None):
         model = build_model(data.info, spec, method, seed, assignments=tables).to(device)
         before = state_digest(model, shared=True)
         _seed(2_000_000_000 + seed * 1_000_003 + 1)
-        metrics = _epoch(model, data.store, order, n, device, _optimizer(model, train))
-        val = _epoch(model, data.store, validation, n, device)
+        metrics = _epoch(model, data.store, order, n, device, _optimizer(model, train), task=task)
+        val = _epoch(model, data.store, validation, n, device, task=task)
         result = dict(initial_shared=before, updated=state_digest(model), train=metrics, val=val)
         if method == "spread":
             checked = torch.cat((order, validation))
@@ -218,25 +254,31 @@ def _bind(path, expected):
         _json(path, expected)
 
 
-def fit(data, spec, method, seed, device, root: Path, revision, *, verify=True, pause_after=None):
+def fit(data, spec, method, seed, device, root: Path, revision, *, fold=None, verify=True, pause_after=None):
     """Resume at epoch boundaries. A pause is for testing or short allocations."""
-    folder = root / f"{method}-s{seed}"
+    if spec["data"]["split_protocol"] == "published":
+        options = data.info.options
+        if (type(fold) is not int or not 0 <= fold < spec["data"]["num_folds"]
+                or options.get("fold") != fold or options.get("split_protocol") != "published"
+                or spec["seeds"][fold] != seed or not data.split_sha256):
+            raise ValueError("published fold, training seed or split mismatch")
+    elif fold is not None:
+        raise ValueError("unexpected fold for single-split protocol")
+    folder = root / run_name(method, seed, fold)
     folder.mkdir(parents=True, exist_ok=True)
     with FileLock(str(folder / ".run.lock"), timeout=0):
         try:
-            return _fit(data, spec, method, seed, device, root, folder, revision, verify, pause_after)
+            return _fit(data, spec, method, seed, device, root, folder, revision, verify, pause_after, fold)
         except Exception as exc:
             _json(folder / "failure.json", {"error": repr(exc), "job": os.getenv("SLURM_JOB_ID")})
             raise
 
 
-def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause_after):
+def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause_after, fold):
     train = spec["training"]
-    if (data.info.dim, data.info.out_channels, data.info.loss, data.info.metric) != (1, 1, "l1", "mae"):
-        raise ValueError("expected a graph regression dataset with one target")
-    if (train["optimizer"], train["scheduler"], train["loss"], train["eval_every"],
-            spec["selection"]) != ("adam", "plateau", "l1", 1, "min_val_mae"):
-        raise ValueError("unsupported training protocol")
+    task = _task(data, spec)
+    metric = task.metric
+    val_key = f"val_{metric}"
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
         raise RuntimeError("strict deterministic algorithms must be enabled")
     runtime = dict(python=platform.python_version(), torch=str(torch.__version__),
@@ -245,10 +287,18 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
                    hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else platform.machine(),
                    deterministic=True, tf32=False, threads=torch.get_num_threads(),
                    cublas_workspace=os.getenv("CUBLAS_WORKSPACE_CONFIG") if device.type == "cuda" else None)
-    common = dict(spec=spec, revision=revision, runtime=runtime, split_sha256=data.split_sha256,
+    common = dict(spec=spec, revision=revision, runtime=runtime,
                   preprocessing_sha256=preprocessing_sha256(data))
+    # Single-split runs keep the original environment schema. For CV, only the
+    # partition varies across folds, and every method must use the same split.
+    if fold is None:
+        common["split_sha256"] = data.split_sha256
     with FileLock(str(root / ".environment.lock")):
         _bind(root / "environment.json", common)
+        if fold is not None:
+            partition = dict(fold=fold, split_sha256=data.split_sha256)
+            _bind(root / f"fold-{fold}.json", partition)
+            common.update(partition)
     assignments = None
     if method == "spread":
         assignments, digest = _spread_cache(folder, data.store, spec, seed, revision)
@@ -257,7 +307,8 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     config = dict(**common, method=method, seed=seed, initial_shared=state_digest(model, shared=True),
                   parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
     with FileLock(str(root / ".environment.lock")):
-        _bind(root / f"seed-{seed}.json", {"initial_shared": config["initial_shared"]})
+        prefix = "" if fold is None else f"fold-{fold}-"
+        _bind(root / f"{prefix}seed-{seed}.json", {"initial_shared": config["initial_shared"]})
     _bind(folder / "config.json", config)
     summary = folder / "summary.json"
     (folder / "failure.json").unlink(missing_ok=True)
@@ -297,14 +348,14 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         start = time.perf_counter()
-        tr = _epoch(model, data.store, order, n, device, opt)
+        tr = _epoch(model, data.store, order, n, device, opt, task=task)
         train_seconds = time.perf_counter() - start
         peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
-        val = _epoch(model, data.store, data.splits["val"], n, device)
-        if best is None or val["mae"] < best["val_mae"]:
-            best = dict(epoch=epoch, val_mae=val["mae"],
-                        model={k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
-        scheduler.step(val["mae"])
+        val = _epoch(model, data.store, data.splits["val"], n, device, task=task)
+        if task.improved(val, best):  # strict comparison keeps the earliest tie
+            best = {"epoch": epoch, val_key: val[metric],
+                    "model": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
+        scheduler.step(val[task.monitor])
         row = dict(epoch=epoch, lr=lr, train=tr, val=val, train_seconds=train_seconds,
                    slurm_job_id=os.getenv("SLURM_JOB_ID"),
                    train_peak_allocated_bytes=peak, order_sha256=hashlib.sha256(order.numpy().tobytes()).hexdigest())
@@ -313,7 +364,7 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
                          optimizer=opt.state_dict(), scheduler=scheduler.state_dict()))
         with metrics.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, allow_nan=False) + "\n")
-        print(f"{folder.name} epoch={epoch} lr={lr:g} train={tr['mae']:.6f} val={val['mae']:.6f} "
+        print(f"{folder.name} epoch={epoch} lr={lr:g} train={tr[metric]:.6f} val={val[metric]:.6f} "
               f"seconds={train_seconds:.2f}", flush=True)
         if pause_after is not None and epoch >= pause_after and epoch < train["epochs"]:
             return None
@@ -321,9 +372,12 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
         raise ValueError("training stopped without a validation checkpoint")
     model.load_state_dict(best["model"])
     _save(folder / "best.pt", dict(config=config, **best))
-    test = _epoch(model, data.store, data.splits["test"], n, device)
+    test = _epoch(model, data.store, data.splits["test"], n, device, task=task)
     result = dict(method=method, seed=seed, epochs=len(history), best_epoch=best["epoch"],
-                  best_val_mae=best["val_mae"], test_mae=test["mae"], test=test,
-                  parameters=config["parameters"], best_sha256=state_digest(model))
+                  test=test, parameters=config["parameters"], best_sha256=state_digest(model))
+    result[f"best_{val_key}"] = best[val_key]
+    result[f"test_{metric}"] = test[metric]
+    if fold is not None:
+        result.update(fold=fold, split_sha256=data.split_sha256)
     _json(summary, result)
     return result

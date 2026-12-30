@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan, smoke-test, run or summarize the frozen ZINC graph comparison."""
+"""Plan, smoke-test, run or summarize paired graph benchmarks."""
 import argparse
 import csv
 import json
@@ -11,6 +11,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from empool_benchmarks.graph_protocol import MAE, objective_for, published_cases, run_name
+
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
 DENSE_SPEC = SPEC.with_name("zinc-graph-dense-v1.json")
 ASAP_SPEC = SPEC.with_name("zinc-graph-asap-v1.json")
@@ -24,7 +26,11 @@ def read(path):
 
 
 def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
-    if (spec["protocol"] != "zinc-graph-v1" or spec["seeds"] != [0, 1, 2, 3]
+    if spec["protocol"] != "zinc-graph-v1":
+        if any(x is not None for x in (dense, asap, spread)) or set(spec["sparse_methods"]) != set(METHODS):
+            raise ValueError("expected the four sparse methods without ZINC extensions")
+        return dict(revision=revision, spec=spec, cases=published_cases(spec, METHODS))
+    if (objective_for(spec) != MAE or spec["seeds"] != [0, 1, 2, 3]
             or set(spec["sparse_methods"]) != set(METHODS)
             or spec["data"] != dict(dataset="zinc", lifting="graph", split_protocol="official")):
         raise ValueError("expected frozen ZINC graph v1 protocol")
@@ -51,15 +57,20 @@ def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
 def collect(root, plan):
     from filelock import FileLock
 
+    metric = objective_for(plan["spec"]).metric
+    test_key, best_key = f"test_{metric}", f"best_val_{metric}"
+    mean_key = f"mean_{test_key}"
     rows, groups = [], []
     with FileLock(str(root / ".status.lock")):
         for i, case in enumerate(plan["cases"]):
-            folder = root / f"{case['method']}-s{case['seed']}"
+            folder = root / run_name(**case)
             summary = folder / "summary.json"
             failure = folder / "failure.json"
             metrics = folder / "metrics.jsonl"
             row = dict(index=i, **case, status="pending", epochs=0, best_epoch=None,
-                       best_val_mae=None, test_mae=None, parameters=None, error="")
+                       **{best_key: None, test_key: None}, parameters=None, error="")
+            if "fold" in case:
+                row["split_sha256"] = ""
             if metrics.exists():
                 for line in metrics.read_text(encoding="utf-8").splitlines(keepends=True):
                     if line.endswith("\n"):
@@ -69,20 +80,26 @@ def collect(root, plan):
                 row.update(status="failed", error=read(failure)["error"])
             elif summary.exists():
                 result = read(summary)
+                if "fold" in case:
+                    manifest = read(root / f"fold-{case['fold']}.json")
+                    if (manifest["fold"] != case["fold"] or any(result.get(k) != v for k, v in case.items())
+                            or result.get("split_sha256") != manifest["split_sha256"]):
+                        raise ValueError(f"summary disagrees with planned case: {folder}")
+                    row["split_sha256"] = result["split_sha256"]
                 row.update(status="done", **{k: result[k] for k in
-                           ("epochs", "best_epoch", "best_val_mae", "test_mae", "parameters")})
+                           ("epochs", "best_epoch", best_key, test_key, "parameters")})
             rows.append(row)
             print(f"{i:2} {folder.name:12} {row['status']:8} epoch {row['epochs']:4} "
-                  f"test MAE {row['test_mae']} {row['error']}")
+                  f"test {metric.upper()} {row[test_key]} {row['error']}")
         for method in dict.fromkeys(c["method"] for c in plan["cases"]):
-            scores = [r["test_mae"] for r in rows if r["method"] == method and r["status"] == "done"]
-            complete = len(scores) == len(plan["spec"]["seeds"])
-            group = dict(method=method, completed=len(scores),
-                         mean_test_mae=statistics.mean(scores) if complete else None,
-                         sample_std=statistics.stdev(scores) if complete else None)
+            scores = [r[test_key] for r in rows if r["method"] == method and r["status"] == "done"]
+            complete = len(scores) == sum(c["method"] == method for c in plan["cases"])
+            group = {"method": method, "completed": len(scores),
+                     mean_key: statistics.mean(scores) if complete else None,
+                     "sample_std": statistics.stdev(scores) if complete else None}
             groups.append(group)
             if complete:
-                print(f"{method}: {group['mean_test_mae']:.6f} +/- {group['sample_std']:.6f}")
+                print(f"{method}: {group[mean_key]:.6f} +/- {group['sample_std']:.6f}")
         for name, content in (("results", rows), ("aggregate", groups)):
             tmp = root / (name + ".csv.tmp")
             with tmp.open("w", newline="", encoding="utf-8") as f:
@@ -91,6 +108,27 @@ def collect(root, plan):
                 writer.writerows(content)
             tmp.replace(root / (name + ".csv"))
     return rows
+
+
+def load_case(spec, case, root):
+    from Lefschetz.data import load
+
+    options = spec["data"].copy()
+    name = options.pop("dataset")
+    if "fold" in case:
+        options["fold"] = case["fold"]
+    data = load(name, root=root, **options)
+    counts = [len(data.splits[k]) for k in ("train", "val", "test")]
+    if name == "zinc":
+        if counts != [10000, 1000, 1000] or data.info.in_channels != [[28], 0] or not data.split_sha256:
+            raise ValueError("unexpected ZINC graph cache or splits")
+    else:
+        from Lefschetz.data.adapters.tu import SOURCES
+
+        if (not data.split_sha256 or min(counts) < 1 or sum(counts) != SOURCES[name].graphs
+                or data.info.options.get("fold") != case["fold"] or data.info.out_channels != 2):
+            raise ValueError("unexpected TU graph cache or splits")
+    return data
 
 
 def main():
@@ -102,6 +140,9 @@ def main():
         for option in ("dense", "asap", "spread"):
             suite.add_argument("--" + option, dest="suite", action="store_const", const=option,
                                help=f"use the separate {option} suite")
+        suite.add_argument("--spec", type=Path, help="graph protocol JSON (defaults to ZINC)")
+        if name == "smoke":
+            cmd.add_argument("--fold", type=int, help="published fold to smoke-test (default 0)")
         if name != "smoke":
             cmd.add_argument("--root", type=Path)
         if name in ("smoke", "run"):
@@ -110,7 +151,7 @@ def main():
         if name == "run":
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
-    config = {"dense": DENSE_SPEC, "asap": ASAP_SPEC, "spread": SPREAD_SPEC, None: SPEC}[args.suite]
+    config = args.spec or {"dense": DENSE_SPEC, "asap": ASAP_SPEC, "spread": SPREAD_SPEC, None: SPEC}[args.suite]
     if args.action != "smoke" and args.root is None:
         args.root = Path("runs") / config.stem
     if args.action == "status":
@@ -124,7 +165,7 @@ def main():
         if dirty.returncode:
             parser.error("commit benchmark changes before creating or running a plan")
     extension = {args.suite: read(config)} if args.suite else {}
-    plan = plan_for(read(SPEC), revision, **extension)
+    plan = plan_for(read(args.spec or SPEC), revision, **extension)
     spec = plan["spec"]
     if args.action == "plan":
         from filelock import FileLock
@@ -139,7 +180,10 @@ def main():
                 tmp.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
                 tmp.replace(path)
         for i, case in enumerate(plan["cases"]):
-            print(i, case["method"], case["seed"])
+            if "fold" in case:
+                print(i, case["method"], case["seed"], case["fold"])
+            else:
+                print(i, case["method"], case["seed"])
         return
     if args.action == "run":
         if not 0 <= args.index < len(plan["cases"]):
@@ -149,29 +193,33 @@ def main():
     # These must be set before importing torch or initializing any CUDA context.
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
-    from Lefschetz.data import load
     from empool_benchmarks.graph.training import deterministic_device, fit, smoke
 
     device = deterministic_device(args.device)
-    data = load("zinc", root=args.data_root, lifting="graph", split_protocol="official")
-    if ([len(data.splits[k]) for k in ("train", "val", "test")] != [10000, 1000, 1000]
-            or data.info.in_channels != [[28], 0] or not data.split_sha256):
-        raise ValueError("unexpected ZINC graph cache or splits")
+    if args.action == "run":
+        case = plan["cases"][args.index]
+    else:
+        case = plan["cases"][0]
+        if args.fold is not None:
+            case = next((c for c in plan["cases"] if c.get("fold") == args.fold), None)
+            if case is None:
+                parser.error("fold outside plan")
+    data = load_case(spec, case, args.data_root)
     if args.action == "smoke":
+        seed = case["seed"]
         shared = set()
         if args.suite in ("asap", "spread"):
             # The single-method suite still needs an independent pairing check.
             from empool_benchmarks.graph.training import build_model, state_digest
 
-            shared.add(state_digest(build_model(data.info, spec, "identity", 0), shared=True))
+            shared.add(state_digest(build_model(data.info, spec, "identity", seed), shared=True))
         for method in dict.fromkeys(c["method"] for c in plan["cases"]):
-            check = smoke(data, spec, method, 0, device)
+            check = smoke(data, spec, method, seed, device)
             shared.add(check["initial_shared"])
             print(method, "PASS", check["updated"], flush=True)
         if len(shared) != 1:
             raise RuntimeError("shared initial weights differ across methods")
         return
-    case = plan["cases"][args.index]
     result = fit(data, spec, **case, device=device, root=args.root, revision=revision)
     print(json.dumps(result, indent=2))
 

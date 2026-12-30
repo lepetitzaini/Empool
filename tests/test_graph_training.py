@@ -1,4 +1,4 @@
-"""Small, offline regression tests for the paired ZINC trainer and run ledger."""
+"""Offline tests for paired ZINC regression and TU classification runs."""
 import csv
 import json
 import random
@@ -248,3 +248,159 @@ def test_spread_cache_binding(tmp_path, data, spec, monkeypatch):
     torch.save(saved, tmp_path / "spread.pt")
     with pytest.raises(ValueError, match="cache mismatch"):
         tr._spread_cache(*args)
+
+
+@pytest.fixture
+def tu_spec():
+    value = CLI["read"](CLI["SPEC"])
+    value.update(protocol="tu-fixture", selection="max_val_accuracy", seeds=list(range(10)),
+                 data=dict(dataset="reddit-binary", lifting="graph", features="constant",
+                           split_protocol="published", num_folds=10))
+    value["backbone"]["channels"] = 8
+    value["training"].update(loss="ce", epochs=3, batch_size=4)
+    return value
+
+
+@pytest.fixture
+def tu_data(data):
+    data.store.x[0] = torch.ones_like(data.store.x[0], dtype=torch.float32)
+    data.store.y = (torch.arange(10) % 2).view(-1, 1)
+    data.info = DatasetInfo("reddit-binary", 1, [1, 0], 2, "multiclass", "ce", "accuracy", True,
+                            options=dict(fold=0, features="constant", split_protocol="published"))
+    return data
+
+
+def test_tu_graph_weighted_metrics_and_singleton_tail(tu_data):
+    from empool_benchmarks.graph import GraphOutput
+
+    logits = torch.tensor([[3., 0.], [0., 3.], [1., 0.], [0., 1.], [0., 4.]])
+
+    class Fixed(torch.nn.Module):
+        pools = ()
+
+        def forward(self, batch):
+            return GraphOutput(logits[batch.ids], {}, [], [(len(batch), 0)])
+
+    result = tr._epoch(Fixed(), tu_data.store, torch.arange(5), 4, "cpu", task=tr.CLASSIFICATION)
+    assert result["graphs"] == 5 and result["accuracy"] == .8 and "mae" not in result
+    expected = torch.nn.functional.cross_entropy(logits, tu_data.store.y[:5, 0])
+    assert result["ce"] == pytest.approx(expected.item())
+
+
+def test_tu_plan_and_complete_folds(tmp_path, tu_spec):
+    # Reusing a seed across folds must not collide or create a Cartesian product.
+    tu_spec["seeds"] = [7] * 10
+    plan = CLI["plan_for"](tu_spec, "rev")
+    assert plan["cases"] == [dict(method=m, seed=7, fold=f)
+                             for f in range(10) for m in CLI["METHODS"]]
+    for f in range(10):
+        split = f"split-{f}"
+        tr._json(tmp_path / f"fold-{f}.json", dict(fold=f, split_sha256=split))
+        tr._json(tmp_path / f"identity-f{f}-s7" / "summary.json",
+                 dict(method="identity", seed=7, fold=f, split_sha256=split, epochs=3,
+                      best_epoch=1, best_val_accuracy=.7, test_accuracy=f / 10, parameters=50))
+    rows = CLI["collect"](tmp_path, plan)
+    assert rows[4]["split_sha256"] == "split-1" and "test_mae" not in rows[4]
+    with (tmp_path / "aggregate.csv").open() as f:
+        groups = list(csv.DictReader(f))
+    assert float(groups[0]["mean_test_accuracy"]) == pytest.approx(.45)
+    assert float(groups[0]["sample_std"]) == pytest.approx(np.std(np.arange(10) / 10, ddof=1))
+    assert groups[1]["mean_test_accuracy"] == ""
+    tr._json(tmp_path / "fold-1.json", dict(fold=1, split_sha256="wrong"))
+    with pytest.raises(ValueError, match="summary"):
+        CLI["collect"](tmp_path, plan)
+    tu_spec["seeds"].pop()
+    with pytest.raises(ValueError, match="seed per fold"):
+        CLI["plan_for"](tu_spec, "rev")
+
+
+def test_tu_load_case_passes_fold_and_keeps_split_seed_fixed(tu_spec, monkeypatch):
+    from types import SimpleNamespace
+
+    def fake_load(name, **kwargs):
+        assert name == "reddit-binary"
+        assert kwargs == dict(root="tmp", lifting="graph", features="constant",
+                              split_protocol="published", fold=2, num_folds=10)
+        return SimpleNamespace(split_sha256="two", info=SimpleNamespace(options={"fold": 2}, out_channels=2),
+                               splits=dict(train=range(1620), val=range(1620, 1800), test=range(1800, 2000)))
+
+    monkeypatch.setattr("Lefschetz.data.load", fake_load)
+    tu_spec["seeds"][2] = 42
+    case = CLI["plan_for"](tu_spec, "rev")["cases"][8]
+    assert CLI["load_case"](tu_spec, case, "tmp").split_sha256 == "two"
+    assert "fold" not in tu_spec["data"]
+
+
+def test_tu_resume_selection_and_scheduler(tmp_path, tu_data, tu_spec, monkeypatch):
+    device = tr.deterministic_device("cpu")
+    args = (tu_data, tu_spec, "identity", 0, device)
+    original = tr._epoch
+    tests = []
+
+    def epoch(model, store, ids, *args, **kwargs):
+        result = original(model, store, ids, *args, **kwargs)
+        if ids is tu_data.splits["val"]:
+            ce, acc = next(validation)
+            result.update(ce=ce, accuracy=acc)
+        if ids is tu_data.splits["test"]:
+            tests.append(tr.state_digest(model))
+        return result
+
+    monkeypatch.setattr(tr, "_epoch", epoch)
+    # Best CE at epoch 3, best accuracy at 2 and 3. A tie must keep epoch 2.
+    trajectory = [(.7, .5), (.8, 1.), (.4, 1.)]
+    validation = iter(trajectory)
+    ref = tr.fit(*args, tmp_path / "ref", "revision", fold=0, verify=False)
+    assert tests == [ref["best_sha256"]]
+    tests.clear()
+    validation = iter(trajectory)
+    assert tr.fit(*args, tmp_path, "revision", fold=0, verify=False, pause_after=1) is None
+    assert not tests
+    for _ in range(2):
+        assert tr.fit(*args, tmp_path, "revision", fold=0, verify=False) == ref
+    assert tests == [ref["best_sha256"]]
+    assert ref["best_epoch"] == 2 and ref["best_val_accuracy"] == 1.
+    assert ref["test_accuracy"] == ref["test"]["accuracy"] and "test_mae" not in ref
+    last = torch.load(tmp_path / "identity-f0-s0" / "last.pt", weights_only=True)
+    assert last["scheduler"]["best"] == .4 and last["config"]["fold"] == 0
+    assert all("ce" in r["train"] and "test" not in r for r in last["history"])
+
+
+def test_tu_folds_share_environment_but_bind_splits(tmp_path, tu_spec, tu_data):
+    device = tr.deterministic_device("cpu")
+    tu_spec["seeds"] = [0] * 10
+
+    def run(method, fold):
+        return tr.fit(tu_data, tu_spec, method, 0, device, tmp_path, "rev", fold=fold, pause_after=1)
+
+    run("identity", 0)
+    run("topk", 0)
+    with pytest.raises(ValueError, match="fold"):
+        run("identity", 1)
+    tu_data.info.options["fold"] = 1
+    tu_data.split_sha256 = "fold-one"
+    tu_data.splits["val"], tu_data.splits["test"] = tu_data.splits["test"], tu_data.splits["val"]
+    run("identity", 1)
+    assert (tmp_path / "identity-f1-s0" / "last.pt").exists()
+    tu_data.split_sha256 = "different"
+    with pytest.raises(ValueError, match="fold-1.json"):
+        run("sag", 1)
+
+
+def test_tu_reject_incompatible_objective_or_labels(tu_data, tu_spec):
+    tu_spec["selection"] = "min_val_mae"
+    with pytest.raises(ValueError, match="selection"):
+        CLI["plan_for"](tu_spec, "rev")
+    tu_spec["selection"] = "max_val_accuracy"
+    tu_data.store.y[0] = 2
+    with pytest.raises(ValueError, match="integer class"):
+        tr.smoke(tu_data, tu_spec, "identity", 0, "cpu")
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_tu_cuda_repeated_steps(tu_data, tu_spec):
+    device = tr.deterministic_device("cuda")
+    checks = [tr.smoke(tu_data, tu_spec, method, 0, device) for method in CLI["METHODS"]]
+    assert len({r["initial_shared"] for r in checks}) == 1
+    assert all("ce" in r["train"] and "accuracy" in r["val"] for r in checks)
