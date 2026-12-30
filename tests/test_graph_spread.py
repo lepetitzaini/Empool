@@ -183,7 +183,11 @@ def test_sparse_auto_and_subset_assignments(monkeypatch):
         assert torch.equal(table[0], ref[0])
     monkeypatch.setattr(spread, "_scores", lambda *_: pytest.fail("unexpected dense candidate stack"))
     selected = torch.tensor([1, 1])
-    for backend in ("sparse", "auto"):
+    reference = spread.prepare_spread(store, **options, ids=selected, backend="sparse")
+    assert [int(table[1].max()) + 1 for table in reference] == [33, 17]
+    # Auto selects incremental for the 65-node graph throughout both stages.
+    # Score parity with full CSR is tested by edge, independently of tie order.
+    for backend in ("incremental", "auto"):
         partial = spread.prepare_spread(store, **options, ids=selected, backend=backend)
         for table, ref in zip(partial, full):
             assert (table[0] == -1).all() and torch.equal(table[1], ref[1])
@@ -194,3 +198,96 @@ def test_sparse_auto_and_subset_assignments(monkeypatch):
         spread.prepare_spread(store, **{**options, "block_rows": 0})
     with pytest.raises(ValueError, match="max_nodes"):
         spread.prepare_spread(store, **{**options, "max_nodes": 64})
+
+
+@pytest.mark.parametrize("block_rows", [1, 4, 128])
+@pytest.mark.parametrize("graph", [
+    nx.empty_graph(5), nx.path_graph(2), nx.path_graph(25), nx.complete_graph(7),
+    nx.barbell_graph(5, 9), nx.gnp_random_graph(23, .13, seed=13),
+    nx.disjoint_union_all([nx.empty_graph(1), nx.star_graph(8), nx.path_graph(17)]),
+])
+def test_incremental_scores_match_both_references(graph, block_rows):
+    from scipy.sparse import csr_matrix
+    from empool_benchmarks.graph.spread_incremental import incremental_scores
+    from empool_benchmarks.graph.spread_sparse import sparse_scores
+
+    dense = nx.to_numpy_array(graph, dtype=bool)
+    adj = csr_matrix(dense)
+    actual = incremental_scores(adj, block_rows)
+    assert actual == sorted(actual) and len(actual) == graph.number_of_edges()
+    for reference in (_scores(dense), sparse_scores(adj)):
+        expected = {(u, v): score for score, u, v in reference}
+        assert {(u, v) for _, u, v in actual} == set(expected)
+        for score, u, v in actual:
+            assert score == pytest.approx(expected[u, v], abs=1e-12, rel=1e-11)
+    np.testing.assert_array_equal(adj.toarray(), dense)
+
+
+def test_incremental_updates_two_hop_normalization_without_full_pass(monkeypatch):
+    from scipy.sparse import csr_matrix
+    from empool_benchmarks.graph import spread_incremental as inc
+
+    # 0-1-2 is a triangle. Contracting 0-1 reduces the degree of 2.
+    # Row 3 therefore changes even though it is adjacent to neither endpoint.
+    graph = nx.path_graph(19)
+    graph.add_edge(0, 2)
+    adj = csr_matrix(nx.to_numpy_array(graph, dtype=bool))
+    assert inc.affected_rows(adj, 0, 1).tolist() == [0, 2, 3]
+    state = inc._Round(adj, block_rows=2)
+    original = state.sums.copy()
+    old = inc.similarity_rows
+    calls = []
+
+    def track(lap, norm2, rows):
+        assert len(rows) <= 2
+        calls.append((lap.shape[0], rows.tolist()))
+        return old(lap, norm2, rows)
+
+    monkeypatch.setattr(inc, "similarity_rows", track)
+    monkeypatch.setattr(inc, "component_spread", lambda *_: pytest.fail("unexpected full pass"))
+    reference = _reference(nx.contracted_nodes(graph, 0, 1, self_loops=False))
+    assert state.contracted_spread(0, 1) == pytest.approx(reference, abs=1e-12)
+    assert [i for size, ids in calls if size == 18 for i in ids] == [0, 1, 2]
+    np.testing.assert_array_equal(state.sums, original)
+
+
+def test_incremental_hub_reuses_leaf_scores_but_keeps_candidates(monkeypatch):
+    from scipy.sparse import csr_matrix
+    from empool_benchmarks.graph import spread_incremental as inc
+
+    # Relabel the hub so it is sometimes the retained and sometimes the removed endpoint.
+    graph = nx.star_graph(18)
+    adj = csr_matrix(nx.to_numpy_array(graph, nodelist=list(range(1, 10)) + [0] + list(range(10, 19)),
+                                       dtype=bool))
+    original = inc.component_spread
+    calls = []
+
+    def record(adj, block_rows):
+        calls.append(adj.shape)
+        return original(adj, block_rows)
+
+    monkeypatch.setattr(inc, "component_spread", record)
+    scores = inc.incremental_scores(adj, block_rows=3)
+    assert calls == [(18, 18)]
+    assert len(scores) == 18 and len({s for s, _, _ in scores}) == 1
+    labels, coarse = _contract(adj, .5, random.Random(12), incremental=True, block_rows=3)
+    assert coarse.shape == (10, 10) and max(np.bincount(labels)) == 10
+
+
+def test_zinc_auto_replay_stays_dense(monkeypatch):
+    from Lefschetz import graph_complex
+    from Lefschetz.data import ComplexStore
+    from empool_benchmarks.graph import spread
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("small auto graphs must stay on the original dense path")
+
+    monkeypatch.setattr(spread, "simple_adjacency", unexpected)
+    graphs = [graph_complex(n, [(i, i + 1) for i in range(n - 1)]) for n in (3, 12, 37, 64)]
+    store = ComplexStore.build(graphs, [[torch.ones(g.num_cells[0], 1), None] for g in graphs],
+                               torch.zeros(len(graphs), 1))
+    for seed in range(4):
+        options = dict(seed=seed, stages=2, ratio=.5, max_nodes=64)
+        ref = spread.prepare_spread(store, backend="dense", **options)
+        current = spread.prepare_spread(store, **options)
+        assert all(torch.equal(a, b) for a, b in zip(current, ref))

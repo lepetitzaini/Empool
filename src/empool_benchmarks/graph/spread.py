@@ -15,6 +15,7 @@ from scipy.sparse import issparse
 from torch_geometric.utils import coalesce
 
 from .pooling import PoolingOperator, PoolingResult
+from .spread_incremental import incremental_scores
 from .spread_sparse import DEFAULT_BLOCK_ROWS, simple_adjacency, sparse_scores
 
 
@@ -63,13 +64,14 @@ def _scores(adj):
     return sorted(result)
 
 
-def _contract(adj, ratio, rng, *, block_rows=DEFAULT_BLOCK_ROWS):
-    """Share matching, rescoring and tie handling across both score backends."""
+def _contract(adj, ratio, rng, *, block_rows=DEFAULT_BLOCK_ROWS, incremental=False):
+    """Share matching, rescoring and tie handling across score backends."""
     sparse = issparse(adj)
+    score_csr = incremental_scores if incremental else sparse_scores
     labels = np.arange(adj.shape[0])
     target = math.ceil(adj.shape[0] * ratio)
     while adj.shape[0] > target:
-        candidates = sparse_scores(adj, block_rows) if sparse else _scores(adj)
+        candidates = score_csr(adj, block_rows) if sparse else _scores(adj)
         if not candidates:
             break
         parent = np.arange(adj.shape[0])
@@ -100,11 +102,11 @@ def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None,
                    backend="auto", block_rows=DEFAULT_BLOCK_ROWS):
     """Precompute assignments. Auto chooses once per original graph, before both stages.
 
-    The ZINC size bound remains independent of the backend. Use backend="sparse"
-    to exercise the bounded implementation on small graphs as well.
+    Auto retains dense scoring through 64 vertices and uses incremental CSR
+    above 64. The "sparse" backend remains the full-recomputation reference.
     """
-    if backend not in ("auto", "dense", "sparse"):
-        raise ValueError("backend must be auto, dense or sparse")
+    if backend not in ("auto", "dense", "sparse", "incremental"):
+        raise ValueError("backend must be auto, dense, sparse or incremental")
     if type(block_rows) is not int or block_rows < 1:
         raise ValueError("block_rows must be a positive integer")
     if store.dim != 1 or stages < 1 or not 0 < ratio < 1:
@@ -124,7 +126,8 @@ def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None,
         pair = edges[1:] == edges[:-1]
         u, v = nodes[:-1][pair], nodes[1:][pair]
         n = int(sizes[idx])
-        if backend == "sparse" or (backend == "auto" and n > _DENSE_LIMIT):
+        incremental = backend == "incremental" or (backend == "auto" and n > _DENSE_LIMIT)
+        if incremental or backend == "sparse":
             adj = simple_adjacency(n, u, v)
         else:
             if n > _DENSE_LIMIT:
@@ -135,7 +138,7 @@ def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None,
         for stage in range(stages):
             # Independent of training RNG, batch order and smoke subset.
             rng = random.Random(f"spread-v1/{seed}/{idx}/{stage}")
-            labels, adj = _contract(adj, ratio, rng, block_rows=block_rows)
+            labels, adj = _contract(adj, ratio, rng, block_rows=block_rows, incremental=incremental)
             tables[stage, idx, :len(labels)] = labels
     return [torch.from_numpy(t) for t in tables]
 
