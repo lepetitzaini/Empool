@@ -404,3 +404,56 @@ def test_tu_cuda_repeated_steps(tu_data, tu_spec):
     checks = [tr.smoke(tu_data, tu_spec, method, 0, device) for method in CLI["METHODS"]]
     assert len({r["initial_shared"] for r in checks}) == 1
     assert all("ce" in r["train"] and "accuracy" in r["val"] for r in checks)
+
+
+def test_reddit_protocol_and_cli_plan(tmp_path, monkeypatch):
+    import sys
+
+    spec = CLI["read"](CLI["REDDIT_SPEC"])
+    assert spec["protocol"] == "reddit-graph-v1"
+    assert spec["data"] == dict(dataset="reddit-binary", lifting="graph", features="constant",
+                                split_protocol="published", num_folds=10)
+    assert spec["backbone"] == dict(channels=64, encoder_layers=2, block_layers=1, jk="cat",
+                                    readout="sum", head_layers=2, dropout=0.)
+    assert spec["training"] == dict(batch_size=8, epochs=200, loss="ce", optimizer="adam", lr=.001,
+                                    weight_decay=0., scheduler="plateau", factor=.5, patience=15,
+                                    min_lr=1e-5, eval_every=1)
+    assert spec["selection"] == "max_val_accuracy" and spec["stages"] == 2
+    assert spec["sparse_methods"] == CLI["read"](CLI["SPEC"])["sparse_methods"]
+    monkeypatch.setenv("EMPOOL_GRAPH_SNAPSHOT", "fixture")
+    monkeypatch.setattr(sys, "argv", ["graph_benchmark.py", "plan", "--reddit", "--root", str(tmp_path)])
+    CLI["main"]()
+    plan = CLI["read"](tmp_path / "plan.json")
+    assert plan["spec"] == spec
+    assert plan["cases"] == [dict(method=m, seed=f, fold=f)
+                             for f in range(10) for m in ("identity", "topk", "sag", "edge")]
+    spec["training"]["epochs"] = 201
+    with pytest.raises(ValueError, match="protocol name"):
+        CLI["plan_for"](spec, "rev")
+
+
+def test_reddit_preflight_and_short_pilot(tmp_path, tu_data, monkeypatch):
+    from empool_benchmarks.graph.preflight import largest_training_batch, reddit_preflight
+
+    device = tr.deterministic_device("cpu")
+    spec = CLI["read"](CLI["REDDIT_SPEC"])
+    plan = CLI["plan_for"](spec, "fixture")
+    assert largest_training_batch(tu_data, 3).tolist() == [5, 4, 1]
+    original = tu_data.store.batch
+
+    def train_or_validation_only(ids):
+        assert set(ids.tolist()).isdisjoint(tu_data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(tu_data.store, "batch", train_or_validation_only)
+    folder = reddit_preflight(tu_data, plan, 0, device, root=tmp_path, pilot_epochs=1)
+    report = CLI["read"](folder / "smoke.json")
+    assert report["largest_train_vertices"] == [7, 6, 5, 4, 3, 2]
+    assert set(report["methods"]) == set(CLI["METHODS"])
+    for method, checks in report["methods"].items():
+        assert checks["regular"]["initial_shared"] == checks["largest"]["initial_shared"]
+        assert checks["largest"]["peak_allocated_bytes"] is None
+        case = folder / "pilot" / f"{method}-f0-s0"
+        assert (case / "last.pt").exists() and not (case / "summary.json").exists()
+        assert len((case / "metrics.jsonl").read_text().splitlines()) == 1
+    assert "test" in tu_data.splits

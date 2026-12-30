@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from empool_benchmarks.graph_protocol import MAE, objective_for, published_cases, run_name
 
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
+REDDIT_SPEC = SPEC.with_name("reddit-graph-v1.json")
 DENSE_SPEC = SPEC.with_name("zinc-graph-dense-v1.json")
 ASAP_SPEC = SPEC.with_name("zinc-graph-asap-v1.json")
 SPREAD_SPEC = SPEC.with_name("zinc-graph-spread-v1.json")
@@ -26,6 +27,8 @@ def read(path):
 
 
 def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
+    if spec["protocol"] == "reddit-graph-v1" and spec != read(REDDIT_SPEC):
+        raise ValueError("changed REDDIT-BINARY v1 protocol requires a new protocol name")
     if spec["protocol"] != "zinc-graph-v1":
         if any(x is not None for x in (dense, asap, spread)) or set(spec["sparse_methods"]) != set(METHODS):
             raise ValueError("expected the four sparse methods without ZINC extensions")
@@ -141,7 +144,11 @@ def main():
             suite.add_argument("--" + option, dest="suite", action="store_const", const=option,
                                help=f"use the separate {option} suite")
         suite.add_argument("--spec", type=Path, help="graph protocol JSON (defaults to ZINC)")
+        suite.add_argument("--reddit", dest="spec", action="store_const", const=REDDIT_SPEC,
+                           help="use the REDDIT-BINARY v1 sparse benchmark")
         if name == "smoke":
+            cmd.add_argument("--pilot-epochs", type=int, default=0, metavar="N",
+                              help="after REDDIT smoke, train N epochs per method on this fold (1..10)")
             cmd.add_argument("--fold", type=int, help="published fold to smoke-test (default 0)")
         if name != "smoke":
             cmd.add_argument("--root", type=Path)
@@ -167,6 +174,9 @@ def main():
     extension = {args.suite: read(config)} if args.suite else {}
     plan = plan_for(read(args.spec or SPEC), revision, **extension)
     spec = plan["spec"]
+    if args.action == "smoke" and args.pilot_epochs:
+        if spec["protocol"] != "reddit-graph-v1" or not 1 <= args.pilot_epochs <= 10:
+            parser.error("--pilot-epochs requires REDDIT-BINARY v1 and a value in 1..10")
     if args.action == "plan":
         from filelock import FileLock
 
@@ -206,6 +216,11 @@ def main():
                 parser.error("fold outside plan")
     data = load_case(spec, case, args.data_root)
     if args.action == "smoke":
+        if spec["protocol"] == "reddit-graph-v1":
+            from empool_benchmarks.graph.preflight import reddit_preflight
+
+            reddit_preflight(data, plan, case["fold"], device, pilot_epochs=args.pilot_epochs)
+            return
         seed = case["seed"]
         shared = set()
         if args.suite in ("asap", "spread"):
