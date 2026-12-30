@@ -256,13 +256,17 @@ class Config:
 
     @classmethod
     def from_file(cls, path: Optional[str] = None, overrides: Sequence[str] = ()) -> Config:
-        """A YAML file of settings, then `key=value` overrides (values parsed as YAML)."""
+        """Load JSON or YAML settings, then `key=value` overrides (parsed as YAML)."""
         import yaml
 
         values: dict[str, Any] = {}
         if path:
             with open(path, encoding="utf-8") as f:
-                values.update(yaml.safe_load(f) or {})
+                # JSON dumps use exponents such as 1e-10, which PyYAML can read as strings.
+                if Path(path).suffix.lower() == ".json":
+                    values.update(json.load(f) or {})
+                else:
+                    values.update(yaml.safe_load(f) or {})
         for item in overrides:
             key, _, raw = item.partition("=")
             if not _:
