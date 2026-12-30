@@ -708,6 +708,37 @@ edges. Loss weights and any score-function estimator belong to the training
 loop. Adapter validation is enabled by default. Use `validate=False` for
 timing after checking the operators to avoid additional CUDA synchronizations.
 
+### Sparse baselines on ZINC-12k
+
+The [frozen Q1.1 protocol](docs/zinc-graph-v1.md) covers the graph suite.
+Load the benchmark specification with JSON. The following example builds
+one model and runs a forward pass from the repository root.
+
+```python
+import json
+from pathlib import Path
+from Lefschetz.data import load
+from empool_benchmarks.graph import GCNBackbone, make_sparse_pools
+
+spec = json.loads(Path("configs/benchmarks/zinc-graph-v1.json").read_text(encoding="utf-8"))
+data = load("zinc", lifting="graph", split_protocol="official")
+method = "sag"  # identity, topk, sag or edge
+backbone = spec["backbone"]
+pools = make_sparse_pools(method, backbone["channels"], spec["stages"],
+                          **spec["sparse_methods"][method])
+model = GCNBackbone(data.info.in_channels[0], data.info.out_channels, pools, **backbone)
+batch = data.store.batch(data.splits["train"][:8])
+print(model(batch).sizes)
+```
+
+For custom stacks, import `TopKPool`, `SAGPool` and `EdgePool` from
+`empool_benchmarks.graph`. Each stage discards obsolete complex state.
+TopK and SAG filter optional scalar weights along with the retained edges.
+EdgePool sums explicit weights over each ordered cluster pair. In contrast,
+the default unweighted path uses one unit per coalesced arc, so supplying
+explicit ones can change the result after contraction. The native PyG
+scorers do not use these weights.
+
 ## Development
 
 Run `uv lock` after editing dependencies. Commit `pyproject.toml` and
