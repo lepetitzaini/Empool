@@ -17,6 +17,7 @@ from empool_benchmarks.graph import training as tr
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[1]
 CLI = runpy.run_path(str(ROOT / "scripts/graph_benchmark.py"))
+ALL_METHODS = CLI["METHODS"] + CLI["DENSE_METHODS"] + ("asap",)
 
 
 @pytest.fixture
@@ -34,6 +35,7 @@ def data():
 def spec():
     value = CLI["read"](CLI["SPEC"])
     value["dense_methods"] = CLI["read"](CLI["DENSE_SPEC"])
+    value["sparse_methods"].update(CLI["read"](CLI["ASAP_SPEC"]))
     value["backbone"]["channels"] = 8
     value["training"].update(epochs=3, batch_size=4)
     return value
@@ -60,7 +62,7 @@ def test_paired_initialization_and_orders(data, spec):
     tr.deterministic_device("cpu")
     digests = []
     for seed in spec["seeds"]:
-        models = [tr.build_model(data.info, spec, method, seed) for method in CLI["METHODS"] + CLI["DENSE_METHODS"]]
+        models = [tr.build_model(data.info, spec, method, seed) for method in ALL_METHODS]
         shared = {tr.state_digest(m, shared=True) for m in models}
         assert len(shared) == 1
         digests.append(shared.pop())
@@ -73,7 +75,7 @@ def test_paired_initialization_and_orders(data, spec):
     assert not torch.equal(order, tr.epoch_order(ids, 1, 1))
 
 
-@pytest.mark.parametrize("method", CLI["METHODS"] + CLI["DENSE_METHODS"])
+@pytest.mark.parametrize("method", ALL_METHODS)
 def test_resume_matches_uninterrupted_and_test_once(tmp_path, data, spec, method, monkeypatch):
     device = tr.deterministic_device("cpu")
     args = (data, spec, method, 1, device)
@@ -104,6 +106,10 @@ def test_resume_matches_uninterrupted_and_test_once(tmp_path, data, spec, method
     assert rows == other and len(rows) == 3
     assert rows[0]["train"]["graphs"] == 6
     assert rows[0]["train"]["nodes"][0] == 27
+    if method == "asap":
+        for row in rows:
+            assert row["train"]["nodes"] == [27, 15, 9]
+            assert "aux_losses" not in row["train"]
     if method in CLI["DENSE_METHODS"]:
         weights = spec["dense_methods"][method]["weights"]
         for row in rows:
@@ -122,7 +128,8 @@ def test_resume_matches_uninterrupted_and_test_once(tmp_path, data, spec, method
         assert torch.equal(last["model"][key], value)
 
 
-def test_plan_order_and_complete_groups_only(tmp_path, spec):
+def test_plan_order_and_complete_groups_only(tmp_path):
+    spec = CLI["read"](CLI["SPEC"])
     plan = CLI["plan_for"](spec, "rev")
     assert len(plan["cases"]) == 16
     assert [(c["method"], c["seed"]) for c in plan["cases"]] == [
@@ -153,7 +160,7 @@ def test_cuda_repeated_steps(data, spec):
     device = tr.deterministic_device("cuda")
     assert torch.are_deterministic_algorithms_enabled()
     assert not torch.is_deterministic_algorithms_warn_only_enabled()
-    for method in CLI["METHODS"] + CLI["DENSE_METHODS"]:
+    for method in ALL_METHODS:
         tr.smoke(data, spec, method, 0, device)
 
 
@@ -182,3 +189,19 @@ def test_dense_penalties_change_pool_update_only_during_training(data, spec, met
     for net in (model, plain):
         tr._epoch(net, *args, torch.optim.SGD(net.parameters(), lr=0.1))
     assert any(not torch.equal(a, b) for a, b in zip(model.pools.parameters(), plain.pools.parameters()))
+
+
+def test_asap_plan_and_paired_backbone(tmp_path, data):
+    base = CLI["read"](CLI["SPEC"])
+    asap = CLI["read"](CLI["ASAP_SPEC"])
+    assert asap == {"asap": {"ratio": 0.5, "max_nodes": 64}}
+    plan = CLI["plan_for"](base, "rev", asap=asap)
+    assert base == CLI["read"](CLI["SPEC"])
+    assert plan["cases"] == [dict(method="asap", seed=s) for s in range(4)]
+    assert [r["status"] for r in CLI["collect"](tmp_path, plan)] == ["pending"] * 4
+    with pytest.raises(ValueError, match="separate"):
+        CLI["plan_for"](base, "rev", CLI["read"](CLI["DENSE_SPEC"]), asap=asap)
+    model = tr.build_model(data.info, plan["spec"], "asap", 0)
+    identity = tr.build_model(data.info, base, "identity", 0)
+    assert tr.state_digest(model, shared=True) == tr.state_digest(identity, shared=True)
+    assert sum(p.numel() for p in model.parameters() if p.requires_grad) == 153353

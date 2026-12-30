@@ -203,3 +203,41 @@ for their combined allocations. The config, seed digests, checkpoint files
 and CSVs follow the same layout. Before combining results, compare split
 and preprocessing hashes, runtime details, per-seed shared initialization
 and common epoch order hashes across roots. The commit IDs will differ.
+
+## B-05 · ASAP
+
+The [ASAP config](../configs/benchmarks/zinc-graph-asap-v1.json) extends
+the same ZINC protocol with four cases. Array indices 0 through 3 equal
+the paired seeds. The independent ASAP stages each retain ceil(N/2) centres
+per graph. Use PyG 2.8.1's default local attention, LEConv fitness and
+SelectTopK, with no intra-cluster GNN, attention dropout or auxiliary loss.
+The expected total is 153,353 parameters including the backbone and both pools.
+
+Use unit weights on the original graph. These encode connectivity only.
+PyG discards the output weights when called without explicit edge weights.
+Keep the weighted ASAP output for the next GCN and the next pool. Add
+missing unit loops inside ASAP, compute SᵀAS with the selected attention
+columns, and remove its diagonal before the shared GCN adds its own loops.
+For differentiable coarsening, use batched dense products per graph with
+zero padding up to the largest graph in the minibatch. Reject graphs above
+64 nodes. This implementation targets small graphs such as ZINC.
+
+### Launching the four ASAP cases
+
+Commit the patch first. Use `--asap` for `plan`, `smoke`, `run` and
+`status`, and as the first argument of the submission script. The default
+root is `runs/zinc-graph-asap-v1`. Leave BENCH_ROOT and CASES unset for
+a fresh four-seed run. The B-03 and B-04 plans and roots are unchanged.
+
+```bash
+# Interactive GPU
+unset LD_LIBRARY_PATH LD_PRELOAD
+PYTHONHASHSEED=0 .venv/bin/python scripts/graph_benchmark.py smoke --asap
+# Login node, after smoke succeeds
+bash scripts/slurm/submit_zinc_graph.sh --asap -p "${PARTITION:?set GPU partition}"
+.venv/bin/python scripts/graph_benchmark.py status --asap
+```
+
+The interactive check compares the shared initialization with the identity
+control and repeats the ASAP updates under strict determinism. Check the
+same hashes across suites as in B-04 before combining the CSVs.

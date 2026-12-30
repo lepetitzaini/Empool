@@ -4,6 +4,7 @@ from __future__ import annotations
 from torch_geometric.nn import EdgePooling, SAGPooling, TopKPooling
 from torch_geometric.utils import coalesce
 
+from .asap import ASAPPool
 from .pooling import IdentityPool, PoolingOperator, PoolingResult
 
 
@@ -63,7 +64,8 @@ class EdgePool(PoolingOperator):
 
 def make_sparse_pools(method: str, channels: int, stages: int = 2, **options) -> list[PoolingOperator]:
     """Build independent stages. Pass only options supported by this method."""
-    operators = {"identity": IdentityPool, "topk": TopKPool, "sag": SAGPool, "edge": EdgePool}
+    operators = {"identity": IdentityPool, "topk": TopKPool, "sag": SAGPool,
+                 "edge": EdgePool, "asap": ASAPPool}
     if method not in operators:
         raise ValueError(f"unknown sparse pooling method {method!r}, expected one of {tuple(operators)}")
     if stages < 1 or channels < 1:

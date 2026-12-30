@@ -14,6 +14,15 @@ if [[ ${1:-} == --dense ]]; then
     suite=(--dense)
     default_root=runs/zinc-graph-dense-v1
     indices=0-7
+elif [[ ${1:-} == --asap ]]; then
+    shift
+    suite=(--asap)
+    default_root=runs/zinc-graph-asap-v1
+    indices=0-3
+fi
+if [[ ${1:-} == --dense || ${1:-} == --asap ]]; then
+    echo "Select only one benchmark suite." >&2
+    exit 2
 fi
 root=${BENCH_ROOT:-$default_root}
 mkdir -p "$root" runs/slurm
@@ -21,6 +30,7 @@ root=$(cd "$root" && pwd -P)
 if ! git diff --quiet HEAD -- src scripts/graph_benchmark.py scripts/slurm configs/benchmarks ||
    ! git ls-files --error-unmatch scripts/graph_benchmark.py src/empool_benchmarks/graph/training.py \
        configs/benchmarks/zinc-graph-dense-v1.json src/empool_benchmarks/graph/dense.py \
+       configs/benchmarks/zinc-graph-asap-v1.json src/empool_benchmarks/graph/asap.py \
        scripts/slurm/zinc_graph.sbatch >/dev/null; then
     echo "Commit the benchmark patch before submitting. Jobs run the committed snapshot." >&2
     exit 1

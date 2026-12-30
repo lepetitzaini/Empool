@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
 DENSE_SPEC = SPEC.with_name("zinc-graph-dense-v1.json")
+ASAP_SPEC = SPEC.with_name("zinc-graph-asap-v1.json")
 DENSE_METHODS = ("diffpool", "mincut")
 METHODS = ("identity", "topk", "sag", "edge")
 
@@ -21,13 +22,18 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def plan_for(spec, revision, dense=None):
+def plan_for(spec, revision, dense=None, *, asap=None):
     if (spec["protocol"] != "zinc-graph-v1" or spec["seeds"] != [0, 1, 2, 3]
             or set(spec["sparse_methods"]) != set(METHODS)
             or spec["data"] != dict(dataset="zinc", lifting="graph", split_protocol="official")):
         raise ValueError("expected frozen ZINC graph v1 protocol")
     methods = METHODS
-    if dense is not None:
+    if asap is not None:
+        if dense is not None or set(asap) != {"asap"}:
+            raise ValueError("expected a separate ASAP suite")
+        spec = {**spec, "sparse_methods": {**spec["sparse_methods"], **asap}}
+        methods = ("asap",)
+    elif dense is not None:
         if set(dense) != set(DENSE_METHODS):
             raise ValueError("expected DiffPool and MinCutPool")
         spec = {**spec, "dense_methods": dense}
@@ -86,7 +92,9 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("plan", "status", "run", "smoke"):
         cmd = sub.add_parser(name)
-        cmd.add_argument("--dense", action="store_true", help="use the separate dense pooling suite")
+        suite = cmd.add_mutually_exclusive_group()
+        suite.add_argument("--dense", action="store_true", help="use the separate dense pooling suite")
+        suite.add_argument("--asap", action="store_true", help="use the separate ASAP suite")
         if name != "smoke":
             cmd.add_argument("--root", type=Path)
         if name in ("smoke", "run"):
@@ -96,7 +104,8 @@ def main():
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
     if args.action != "smoke" and args.root is None:
-        args.root = Path("runs") / (DENSE_SPEC.stem if args.dense else SPEC.stem)
+        config = ASAP_SPEC if args.asap else DENSE_SPEC if args.dense else SPEC
+        args.root = Path("runs") / config.stem
     if args.action == "status":
         collect(args.root, read(args.root / "plan.json"))
         return
@@ -107,7 +116,8 @@ def main():
                                 "configs/benchmarks"], cwd=ROOT)
         if dirty.returncode:
             parser.error("commit benchmark changes before creating or running a plan")
-    plan = plan_for(read(SPEC), revision, read(DENSE_SPEC) if args.dense else None)
+    plan = plan_for(read(SPEC), revision, dense=read(DENSE_SPEC) if args.dense else None,
+                    asap=read(ASAP_SPEC) if args.asap else None)
     spec = plan["spec"]
     if args.action == "plan":
         from filelock import FileLock
@@ -142,7 +152,12 @@ def main():
         raise ValueError("unexpected ZINC graph cache or splits")
     if args.action == "smoke":
         shared = set()
-        for method in (DENSE_METHODS if args.dense else METHODS):
+        if args.asap:
+            # The single-method suite still needs an independent pairing check.
+            from empool_benchmarks.graph.training import build_model, state_digest
+
+            shared.add(state_digest(build_model(data.info, spec, "identity", 0), shared=True))
+        for method in dict.fromkeys(c["method"] for c in plan["cases"]):
             check = smoke(data, spec, method, 0, device)
             shared.add(check["initial_shared"])
             print(method, "PASS", check["updated"], flush=True)
