@@ -81,3 +81,116 @@ def test_repeated_ids_keep_separate_graphs():
     result.validate(2, 1)
     assert result.x.flatten().tolist() == [0.5, 2.5]
     assert result.edge_index.tolist() == [[0, 1], [0, 1]]
+
+
+@pytest.mark.parametrize("graph", [
+    nx.empty_graph(1), nx.path_graph(2), nx.path_graph(9), nx.cycle_graph(7),
+    nx.complete_graph(6), nx.star_graph(13), nx.barbell_graph(5, 2),
+])
+def test_sparse_geometry_matches_laplacian_and_spectral_spread(graph):
+    from scipy.sparse import csr_matrix
+    from empool_benchmarks.graph.spread_sparse import (
+        component_spread, normalized_laplacian, similarity_rows, similarity_sums,
+    )
+
+    dense = nx.to_numpy_array(graph, dtype=bool)
+    adj = csr_matrix(dense)
+    lap = normalized_laplacian(adj)
+    inv = 1 / np.sqrt(np.maximum(dense.sum(1), 1))
+    expected = np.eye(len(graph)) - dense * inv[:, None] * inv[None, :]
+    assert lap.format == "csr" and lap.dtype == np.float64
+    np.testing.assert_allclose(lap.toarray(), expected, atol=1e-14)
+    # Pairs outside two hops have zero inner product but positive similarity.
+    kernel = np.exp(-np.linalg.norm(expected[:, None, :] - expected[None, :, :], axis=2))
+    rows = np.arange(len(graph))[::-2]
+    actual = similarity_rows(lap, (expected ** 2).sum(axis=1), rows)
+    np.testing.assert_allclose(actual, kernel[rows], rtol=1e-12, atol=1e-13)
+    for block_rows in (1, 3, 128):
+        np.testing.assert_allclose(similarity_sums(lap, block_rows), kernel.sum(1), rtol=1e-12)
+        assert component_spread(adj, block_rows) == pytest.approx(_reference(graph), rel=1e-12, abs=1e-12)
+
+
+@pytest.mark.parametrize("graph", [
+    nx.empty_graph(4), nx.complete_graph(2), nx.star_graph(9), nx.complete_graph(7),
+    nx.Graph([(0, 3), (1, 4), (3, 5), (0, 5), (1, 2)]),
+    nx.gnp_random_graph(17, 0.24, seed=17),
+])
+def test_sparse_scores_match_each_dense_candidate(graph):
+    from scipy.sparse import csr_matrix
+    from empool_benchmarks.graph.spread_sparse import sparse_scores
+
+    adj = nx.to_numpy_array(graph, nodelist=range(len(graph)), dtype=bool)
+    expected = {(u, v): score for score, u, v in _scores(adj)}
+    actual = sparse_scores(csr_matrix(adj), block_rows=3)
+    assert actual == sorted(actual)
+    assert len(actual) == len(expected) == graph.number_of_edges()
+    assert {(u, v) for _, u, v in actual} == set(expected)
+    for score, u, v in actual:
+        assert score == pytest.approx(expected[u, v], rel=1e-11, abs=1e-12)
+
+
+def test_sparse_quotient_removes_loops_and_duplicates():
+    from empool_benchmarks.graph.spread_sparse import simple_adjacency
+
+    adj = simple_adjacency(4, np.array([0, 0, 1, 2, 2]), np.array([0, 1, 0, 1, 1]))
+    assert adj.dtype == bool and adj.nnz == 4
+    np.testing.assert_array_equal(adj.toarray(), [[0, 1, 0, 0], [1, 0, 1, 0],
+                                                 [0, 1, 0, 0], [0, 0, 0, 0]])
+
+
+def test_sparse_star_bounds_dense_workspace(monkeypatch):
+    from scipy.sparse import csr_matrix
+    from empool_benchmarks.graph.spread_sparse import component_spread
+
+    adj = csr_matrix(nx.to_numpy_array(nx.star_graph(72), dtype=bool))
+    original = csr_matrix.toarray
+    shapes = []
+
+    def bounded(matrix, *args, **kwargs):
+        shapes.append(matrix.shape)
+        assert matrix.shape[0] <= 7
+        return original(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(csr_matrix, "toarray", bounded)
+    assert np.isfinite(component_spread(adj, block_rows=7))
+    assert shapes == [(7, 73)] * 10 + [(3, 73)]
+
+
+def test_sparse_hierarchy_stops_at_component_count():
+    from scipy.sparse import csr_matrix
+
+    # Several matching rounds, a two-node component and an isolate.
+    graph = nx.disjoint_union_all([nx.star_graph(5), nx.path_graph(2), nx.empty_graph(1)])
+    adj = csr_matrix(nx.to_numpy_array(graph, dtype=bool))
+    labels, coarse = _contract(adj, .2, random.Random(9), block_rows=2)
+    assert coarse.format == "csr" and coarse.shape == (3, 3) and coarse.nnz == 0
+    np.testing.assert_array_equal(labels, [0] * 6 + [1, 1, 2])
+    assert adj.nnz == 12
+
+
+def test_sparse_auto_and_subset_assignments(monkeypatch):
+    from Lefschetz import graph_complex
+    from Lefschetz.data import ComplexStore
+    from empool_benchmarks.graph import spread
+
+    graphs = [graph_complex(n, [(i, i + 1) for i in range(n - 1)]) for n in (5, 65)]
+    store = ComplexStore.build(graphs, [[torch.ones(g.num_cells[0], 1), None] for g in graphs],
+                               torch.zeros(2, 1))
+    options = dict(seed=3, stages=2, ratio=.5, max_nodes=65, block_rows=8)
+    full = spread.prepare_spread(store, **options)
+    dense = spread.prepare_spread(store, **options, ids=torch.tensor([0]), backend="dense")
+    for table, ref in zip(full, dense):
+        assert torch.equal(table[0], ref[0])
+    monkeypatch.setattr(spread, "_scores", lambda *_: pytest.fail("unexpected dense candidate stack"))
+    selected = torch.tensor([1, 1])
+    for backend in ("sparse", "auto"):
+        partial = spread.prepare_spread(store, **options, ids=selected, backend=backend)
+        for table, ref in zip(partial, full):
+            assert (table[0] == -1).all() and torch.equal(table[1], ref[1])
+        assert [int(table[1].max()) + 1 for table in partial] == [33, 17]
+    with pytest.raises(ValueError, match="dense reference"):
+        spread.prepare_spread(store, **options, ids=selected, backend="dense")
+    with pytest.raises(ValueError, match="block_rows"):
+        spread.prepare_spread(store, **{**options, "block_rows": 0})
+    with pytest.raises(ValueError, match="max_nodes"):
+        spread.prepare_spread(store, **{**options, "max_nodes": 64})

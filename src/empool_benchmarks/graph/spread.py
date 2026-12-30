@@ -11,9 +11,15 @@ import random
 import networkx as nx
 import numpy as np
 import torch
+from scipy.sparse import issparse
 from torch_geometric.utils import coalesce
 
 from .pooling import PoolingOperator, PoolingResult
+from .spread_sparse import DEFAULT_BLOCK_ROWS, simple_adjacency, sparse_scores
+
+
+# Preserve the original vectorized reference for the frozen ZINC protocol.
+_DENSE_LIMIT = 64
 
 
 def _spread(adjacency):
@@ -57,16 +63,17 @@ def _scores(adj):
     return sorted(result)
 
 
-def _contract(adj, ratio, rng):
-    """Greedy disjoint contractions, rescoring after each exhausted matching."""
-    labels = np.arange(len(adj))
-    target = math.ceil(len(adj) * ratio)
-    while len(adj) > target:
-        candidates = _scores(adj)
+def _contract(adj, ratio, rng, *, block_rows=DEFAULT_BLOCK_ROWS):
+    """Share matching, rescoring and tie handling across both score backends."""
+    sparse = issparse(adj)
+    labels = np.arange(adj.shape[0])
+    target = math.ceil(adj.shape[0] * ratio)
+    while adj.shape[0] > target:
+        candidates = sparse_scores(adj, block_rows) if sparse else _scores(adj)
         if not candidates:
             break
-        parent = np.arange(len(adj))
-        remaining = len(adj) - target
+        parent = np.arange(adj.shape[0])
+        remaining = adj.shape[0] - target
         while remaining and candidates:
             best = candidates[0][0]
             ties = 1
@@ -79,14 +86,27 @@ def _contract(adj, ratio, rng):
         _, group = np.unique(parent, return_inverse=True)
         labels = group[labels]
         src, dst = adj.nonzero()
-        adj = np.zeros((group.max() + 1,) * 2, dtype=bool)
-        adj[group[src], group[dst]] = True
-        np.fill_diagonal(adj, False)
+        if sparse:
+            upper = src < dst
+            adj = simple_adjacency(group.max() + 1, group[src[upper]], group[dst[upper]])
+        else:
+            adj = np.zeros((group.max() + 1,) * 2, dtype=bool)
+            adj[group[src], group[dst]] = True
+            np.fill_diagonal(adj, False)
     return labels, adj
 
 
-def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None):
-    """Precompute local labels from incidence alone. Optional IDs limit smoke work."""
+def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None,
+                   backend="auto", block_rows=DEFAULT_BLOCK_ROWS):
+    """Precompute assignments. Auto chooses once per original graph, before both stages.
+
+    The ZINC size bound remains independent of the backend. Use backend="sparse"
+    to exercise the bounded implementation on small graphs as well.
+    """
+    if backend not in ("auto", "dense", "sparse"):
+        raise ValueError("backend must be auto, dense or sparse")
+    if type(block_rows) is not int or block_rows < 1:
+        raise ValueError("block_rows must be a positive integer")
     if store.dim != 1 or stages < 1 or not 0 < ratio < 1:
         raise ValueError("expected graphs, positive stages and a fractional ratio")
     sizes = store.num_cells[:, 0].numpy()
@@ -103,13 +123,19 @@ def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None):
         edges, nodes = incidence[:, ptr[idx]:ptr[idx + 1]]
         pair = edges[1:] == edges[:-1]
         u, v = nodes[:-1][pair], nodes[1:][pair]
-        adj = np.zeros((sizes[idx], sizes[idx]), dtype=bool)
-        adj[u, v] = adj[v, u] = True
-        np.fill_diagonal(adj, False)
+        n = int(sizes[idx])
+        if backend == "sparse" or (backend == "auto" and n > _DENSE_LIMIT):
+            adj = simple_adjacency(n, u, v)
+        else:
+            if n > _DENSE_LIMIT:
+                raise ValueError("dense reference supports at most 64 vertices; use sparse or auto")
+            adj = np.zeros((n, n), dtype=bool)
+            adj[u, v] = adj[v, u] = True
+            np.fill_diagonal(adj, False)
         for stage in range(stages):
             # Independent of training RNG, batch order and smoke subset.
             rng = random.Random(f"spread-v1/{seed}/{idx}/{stage}")
-            labels, adj = _contract(adj, ratio, rng)
+            labels, adj = _contract(adj, ratio, rng, block_rows=block_rows)
             tables[stage, idx, :len(labels)] = labels
     return [torch.from_numpy(t) for t in tables]
 

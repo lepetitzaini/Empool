@@ -1,0 +1,46 @@
+Exact SpreadEdgePool preprocessing (B-10a)
+==========================================
+
+The CPU function empool_benchmarks.graph.spread.prepare_spread accepts
+backend="auto" (default), "sparse" or "dense". Auto keeps the original
+dense implementation for graphs up to 64 vertices and uses CSR above that
+threshold, including all subsequent rounds and stages of the same graph.
+Forced dense scoring is limited to 64 vertices. The separate max_nodes bound
+still applies to the entire store. The ZINC configuration and REDDIT-BINARY
+sparse baseline array are unchanged.
+
+Example for an already loaded graph dataset, using a few training IDs::
+
+    from empool_benchmarks.graph.spread import prepare_spread
+
+    tables = prepare_spread(
+        data.store, seed=0, stages=2, ratio=0.5,
+        max_nodes=int(data.store.num_cells[:, 0].max()),
+        backend="sparse", block_rows=128, ids=data.splits["train"][:3],
+    )
+
+For full runs, omit ids. Explicit backend and block size options in the
+spread specification are already part of the training cache key. The
+output remains a list of CPU assignment tables indexed by original graph
+ID and stage-local vertex ID. Unselected rows contain only -1.
+
+The scorer processes each connected component separately and each possible
+edge contraction in turn. It constructs a Boolean CSR quotient and computes
+the symmetric normalized Laplacian L in float64. For a row block B it
+computes L[B, :] @ L and uses squared row norms to recover all pairwise
+distances in that block. Zero Gram entries still contribute to the kernel.
+The diagonal similarities are fixed to one. This computes full spread
+scores, with no minimum-distance approximation or edge sampling.
+
+With n vertices, m edges and b rows per block, a component needs
+O(n + m + b*n) temporary space, excluding the dataset and assignment tables.
+Sparse Gram products can fill in on hubs, so the row slice precedes the
+product. A complete scoring pass still evaluates every candidate, including
+quadratic similarity work per contracted graph. B-10b will target repeated
+work across candidates. This patch makes no production runtime claim.
+
+Both implementations use the same greedy matching and seeded tie rules.
+Compare scores by edge with numerical tolerance. Floating-point reduction
+order may permute near-tied edges within a tie group, so identical assignment
+tables across backends are not guaranteed. Fix the backend, dependency
+versions, block size and seed for reproducible experiments.
