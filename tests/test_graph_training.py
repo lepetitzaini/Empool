@@ -457,3 +457,41 @@ def test_reddit_preflight_and_short_pilot(tmp_path, tu_data, monkeypatch):
         assert (case / "last.pt").exists() and not (case / "summary.json").exists()
         assert len((case / "metrics.jsonl").read_text().splitlines()) == 1
     assert "test" in tu_data.splits
+
+
+def test_reddit_spread_resume_and_paired_smoke(tmp_path, tu_data):
+    from empool_benchmarks.graph.preflight import spread_preflight
+    from empool_benchmarks.graph.spread_jobs import prepare_parts
+
+    device = tr.deterministic_device("cpu")
+    base = CLI["read"](CLI["REDDIT_SPEC"])
+    plan = CLI["plan_for"](base, "rev", spread=CLI["read"](CLI["REDDIT_SPREAD_SPEC"]))
+    spec = plan["spec"]
+    assert plan["cases"] == [dict(method="spread", fold=f, seed=f) for f in range(10)]
+    assert all(spec[k] == v for k, v in base.items())
+    assert spec["budget"] == dict(seconds=86400, workers=4)
+    store = tu_data.store
+    inputs = dict(seed=0, stages=2, options=spec["spread"], revision="rev")
+    folder = tmp_path / "resume"
+    prepare_parts(folder, store, inputs, 1, ids=[5, 1])
+    existing = folder / "parts/5.json"
+    stamp = existing.stat().st_mtime_ns
+    actual = prepare_parts(folder, store, inputs, 2)
+    assert existing.stat().st_mtime_ns == stamp
+    reference = tr.prepare_spread(store, 0, 2, **spec["spread"])
+    assert all(torch.equal(a, b) for a, b in zip(actual, reference))
+    with pytest.raises(ValueError, match="cache mismatch"):
+        prepare_parts(folder, store, dict(inputs, seed=1), 1)
+    saved = CLI["read"](existing)
+    saved["record"]["rows"][0][0] += 1
+    existing.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="cache mismatch"):
+        prepare_parts(folder, store, inputs, 1)
+
+    spec["budget"]["workers"] = 1
+    smoke = spread_preflight(tu_data, plan, plan["cases"][0], device, root=tmp_path)
+    report = CLI["read"](smoke / "smoke.json")
+    assert set(report["ids"]).isdisjoint(tu_data.splits["test"].tolist())
+    assert report["check"]["initial_shared"] == tr.state_digest(
+        tr.build_model(tu_data.info, spec, "identity", 0), shared=True)
+    assert not (smoke / "summary.json").exists()

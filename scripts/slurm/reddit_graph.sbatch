@@ -23,5 +23,24 @@ git archive "$EMPOOL_GRAPH_SNAPSHOT" src scripts/graph_benchmark.py configs/benc
     tar -x -C "$tmp"
 echo "commit=$EMPOOL_GRAPH_SNAPSHOT host=$(hostname) task=$SLURM_ARRAY_TASK_ID"
 runner=(.venv/bin/python "$tmp/scripts/graph_benchmark.py")
+suite=${3:---reddit}
+if [[ $suite == --reddit-spread ]]; then
+    # Slurm delivers the advance warning only to this shell. The Python
+    # supervisor stops the process group and records this attempt's time.
+    child=
+    notify_budget() { if [[ -n $child ]]; then kill -USR1 "$child" 2>/dev/null || true; fi; }
+    trap notify_budget USR1 TERM
+    "${runner[@]}" run "$suite" --index "$SLURM_ARRAY_TASK_ID" --root "$root" --data-root "$PWD/data" --device cuda &
+    child=$!
+    code=0
+    wait "$child" || code=$?
+    if (( code > 128 )) && kill -0 "$child" 2>/dev/null; then
+        code=0
+        wait "$child" || code=$?
+    fi
+    child=
+    "${runner[@]}" status "$suite" --root "$root"
+    exit "$code"
+fi
 "${runner[@]}" run --reddit --index "$SLURM_ARRAY_TASK_ID" --root "$root" --data-root "$PWD/data" --device cuda
 "${runner[@]}" status --reddit --root "$root"

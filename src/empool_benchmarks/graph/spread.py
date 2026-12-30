@@ -120,27 +120,34 @@ def prepare_spread(store, seed, stages, *, ratio, max_nodes, ids=None,
     incidence = store.mu_index[1].numpy()
     selected = range(len(store)) if ids is None else sorted(set(ids.tolist()))
     for idx in selected:
-        # The store groups local incidences by edge. Two entries give a
-        # non-loop edge. One entry is a loop and cannot be contracted.
-        edges, nodes = incidence[:, ptr[idx]:ptr[idx + 1]]
-        pair = edges[1:] == edges[:-1]
-        u, v = nodes[:-1][pair], nodes[1:][pair]
-        n = int(sizes[idx])
-        incremental = backend == "incremental" or (backend == "auto" and n > _DENSE_LIMIT)
-        if incremental or backend == "sparse":
-            adj = simple_adjacency(n, u, v)
-        else:
-            if n > _DENSE_LIMIT:
-                raise ValueError("dense reference supports at most 64 vertices; use sparse or auto")
-            adj = np.zeros((n, n), dtype=bool)
-            adj[u, v] = adj[v, u] = True
-            np.fill_diagonal(adj, False)
-        for stage in range(stages):
-            # Independent of training RNG, batch order and smoke subset.
-            rng = random.Random(f"spread-v1/{seed}/{idx}/{stage}")
-            labels, adj = _contract(adj, ratio, rng, block_rows=block_rows, incremental=incremental)
+        rows = graph_assignments(idx, int(sizes[idx]), incidence[:, ptr[idx]:ptr[idx + 1]],
+                                 seed, stages, ratio=ratio, backend=backend, block_rows=block_rows)
+        for stage, labels in enumerate(rows):
             tables[stage, idx, :len(labels)] = labels
     return [torch.from_numpy(t) for t in tables]
+
+
+def graph_assignments(idx, n, incidence, seed, stages, *, ratio, backend, block_rows):
+    """One independent graph. Incidences are grouped by edge, loops have one entry."""
+    edges, nodes = incidence
+    pair = edges[1:] == edges[:-1]
+    u, v = nodes[:-1][pair], nodes[1:][pair]
+    rows = []
+    incremental = backend == "incremental" or (backend == "auto" and n > _DENSE_LIMIT)
+    if incremental or backend == "sparse":
+        adj = simple_adjacency(n, u, v)
+    else:
+        if n > _DENSE_LIMIT:
+            raise ValueError("dense reference supports at most 64 vertices; use sparse or auto")
+        adj = np.zeros((n, n), dtype=bool)
+        adj[u, v] = adj[v, u] = True
+        np.fill_diagonal(adj, False)
+    for stage in range(stages):
+        # Independent of training RNG, batch order and smoke subset.
+        rng = random.Random(f"spread-v1/{seed}/{idx}/{stage}")
+        labels, adj = _contract(adj, ratio, rng, block_rows=block_rows, incremental=incremental)
+        rows.append(labels)
+    return rows
 
 
 class SpreadEdgePool(PoolingOperator):

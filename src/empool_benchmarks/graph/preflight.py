@@ -71,3 +71,64 @@ def reddit_preflight(data, plan, fold, device, *, pilot_epochs=0, root=Path("run
                    revision=plan["revision"], pause_after=pilot_epochs)
         print(f"Validation-only pilot logs: {folder / 'pilot'}", flush=True)
     return folder
+
+
+def spread_preflight(data, plan, case, device, *, profile=False, root=Path("runs/reddit-spread-preflight")):
+    """Cheap paired replay or an independent topology-only profile on training quantiles."""
+    from .spread_jobs import prepare_parts
+
+    spec, seed = plan["spec"], case["seed"]
+    if (data.info.name != "reddit-binary" or data.info.in_channels != [1, 0]
+            or data.info.options.get("features") != "constant"
+            or data.info.options.get("fold") != case["fold"]):
+        raise ValueError("expected constant-feature REDDIT-BINARY for the planned fold")
+    root.mkdir(parents=True, exist_ok=True)
+    folder = Path(mkdtemp(prefix=f"fold-{case['fold']}-", dir=root))
+    print(f"Preflight directory {folder}", flush=True)
+    sizes = data.store.num_cells[:, 0]
+
+    def ordered(split):
+        ids = data.splits[split]
+        return ids[sizes[ids].argsort(stable=True)]
+
+    train = ordered("train")
+    if profile:
+        ids = [int(train[round((len(train) - 1) * q)]) for q in (.25, .5, .75, .9, .95, 1.)]
+    else:
+        n = spec["training"]["batch_size"]
+        from .spread import _DENSE_LIMIT
+
+        small = train[:2 * n].clone()
+        larger = train[sizes[train] > _DENSE_LIMIT]
+        if len(larger) and int(sizes[small[-1]]) <= _DENSE_LIMIT:
+            small[-1] = larger[0]
+        splits = dict(train=small, val=ordered("val")[:n])
+        data = replace(data, splits=splits)
+        ids = torch.cat(list(splits.values())).tolist()
+    report = dict(case=case, revision=plan["revision"], spec=spec, split_sha256=data.split_sha256,
+                  ids=ids, nodes=sizes[ids].tolist(), device=str(device))
+    print(f"Graph IDs {ids}, sizes {report['nodes']}", flush=True)
+    tr._json(folder / "selection.json", report)
+    inputs = dict(stages=spec["stages"], options=spec["spread"], seed=seed, revision=plan["revision"])
+    start = perf_counter()
+    tables = prepare_parts(folder, data.store, inputs, spec["budget"]["workers"], ids=ids)
+    report["preprocessing_seconds"] = perf_counter() - start
+    if profile:
+        tr._json(folder / "profile.json", report)
+        print(f"Training-only CPU profile: {folder / 'spread-profile.json'}", flush=True)
+        return folder
+    identity = tr.build_model(data.info, spec, "identity", seed)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    start = perf_counter()
+    check = tr.smoke(data, spec, "spread", seed, device, assignments=tables)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        report["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+    report["replay_seconds"] = perf_counter() - start
+    if check["initial_shared"] != tr.state_digest(identity, shared=True):
+        raise RuntimeError("shared initial weights differ from identity")
+    tr._json(folder / "smoke.json", dict(**report, check=check))
+    print(f"SpreadEdgePool paired smoke PASS: {folder / 'smoke.json'}", flush=True)
+    return folder

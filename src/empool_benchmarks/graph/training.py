@@ -230,6 +230,9 @@ def _spread_cache(folder, store, spec, seed, revision):
     path = folder / "spread.pt"
     inputs = dict(seed=seed, revision=revision, stages=spec["stages"], options=spec["spread"],
                   topology_sha256=_digest_tensors((store.num_cells, store.inc_ptr[1], store.mu_index[1])))
+    if "budget" in spec:
+        import scipy
+        inputs.update(scipy=scipy.__version__, numpy=np.__version__)
     if path.exists():
         saved = torch.load(path, map_location="cpu", weights_only=True)
         tables = saved["tables"]
@@ -238,7 +241,11 @@ def _spread_cache(folder, store, spec, seed, revision):
     else:
         print(f"Precomputing SpreadEdgePool for {len(store)} graphs, seed {seed}", flush=True)
         start = time.perf_counter()
-        tables = prepare_spread(store, seed, spec["stages"], **spec["spread"])
+        if "budget" in spec:
+            from .spread_jobs import prepare_parts
+            tables = prepare_parts(folder, store, inputs, spec["budget"]["workers"])
+        else:
+            tables = prepare_spread(store, seed, spec["stages"], **spec["spread"])
         saved = dict(inputs=inputs, tables=tables, seconds=time.perf_counter() - start,
                      sha256=_digest_tensors(tables))
         _save(path, saved)
@@ -299,10 +306,19 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
             partition = dict(fold=fold, split_sha256=data.split_sha256)
             _bind(root / f"fold-{fold}.json", partition)
             common.update(partition)
+    events = {}
+
+    def phase(name):
+        if "budget" in spec:
+            events[name] = time.monotonic()
+            _json(folder / "phase.json", events)
+
     assignments = None
     if method == "spread":
+        phase("preprocessing")
         assignments, digest = _spread_cache(folder, data.store, spec, seed, revision)
         common = dict(common, spread_sha256=digest)
+        phase("setup")
     model = build_model(data.info, spec, method, seed, assignments=assignments).to(device)
     config = dict(**common, method=method, seed=seed, initial_shared=state_digest(model, shared=True),
                   parameters=sum(p.numel() for p in model.parameters() if p.requires_grad))
@@ -339,6 +355,7 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     metrics = folder / "metrics.jsonl"
     with atomic_path(metrics) as tmp:
         tmp.write_text("".join(json.dumps(row) + "\n" for row in history), encoding="utf-8")
+    phase("training")
     for epoch in range(len(history) + 1, train["epochs"] + 1):
         lr = opt.param_groups[0]["lr"]
         if lr < train["min_lr"]:
@@ -372,6 +389,7 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
         raise ValueError("training stopped without a validation checkpoint")
     model.load_state_dict(best["model"])
     _save(folder / "best.pt", dict(config=config, **best))
+    phase("evaluation")
     test = _epoch(model, data.store, data.splits["test"], n, device, task=task)
     result = dict(method=method, seed=seed, epochs=len(history), best_epoch=best["epoch"],
                   test=test, parameters=config["parameters"], best_sha256=state_digest(model))
@@ -379,5 +397,6 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     result[f"test_{metric}"] = test[metric]
     if fold is not None:
         result.update(fold=fold, split_sha256=data.split_sha256)
+    phase("finalizing")
     _json(summary, result)
     return result

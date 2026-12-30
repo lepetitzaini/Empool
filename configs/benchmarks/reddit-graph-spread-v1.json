@@ -1,0 +1,4 @@
+{
+  "spread": {"ratio": 0.5, "max_nodes": 8192, "backend": "auto", "block_rows": 128},
+  "budget": {"seconds": 86400, "workers": 4}
+}

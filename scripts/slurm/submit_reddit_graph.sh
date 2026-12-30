@@ -4,17 +4,29 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset LD_LIBRARY_PATH LD_PRELOAD EMPOOL_GRAPH_SNAPSHOT PYTHONPATH
 export PYTHONHASHSEED=0
+suite=--reddit
+name=reddit-graph
+max=39
+extra=()
+if [[ ${1:-} == --spread ]]; then
+    shift
+    suite=--reddit-spread
+    name=reddit-graph-spread
+    max=9
+    extra=(--signal=B:USR1@180 --job-name="$name" --output="runs/slurm/$name-%A_%a.out"
+           --error="runs/slurm/$name-%A_%a.err" --cpus-per-task=4 --mem=16G --gres=gpu:1)
+fi
 parallel=${MAX_PARALLEL:-2}
-cases=${CASES-0-39}
-[[ "$parallel" =~ ^([1-9]|[1-3][0-9]|40)$ ]] || { echo "MAX_PARALLEL must be 1..40" >&2; exit 2; }
+cases=${CASES-0-$max}
+[[ "$parallel" =~ ^[1-9][0-9]?$ ]] && (( parallel <= max + 1 )) || { echo "MAX_PARALLEL must be 1..$((max+1))" >&2; exit 2; }
 # Accept a comma-separated list of indices and inclusive ranges, without a second throttle.
 [[ "$cases" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || { echo "Invalid CASES" >&2; exit 2; }
 IFS=, read -ra ranges <<< "$cases"
 for part in "${ranges[@]}"; do
     first=${part%-*}
     last=${part#*-}
-    if [[ ! $first =~ ^([0-9]|[1-3][0-9])$ || ! $last =~ ^([0-9]|[1-3][0-9])$ ]] || (( first > last )); then
-        echo "Invalid case range $part (expected 0..39)" >&2
+    if [[ ! $first =~ ^([0-9]|[1-3][0-9])$ || ! $last =~ ^([0-9]|[1-3][0-9])$ ]] || (( first > last || last > max )); then
+        echo "Invalid case range $part (expected 0..$max)" >&2
         exit 2
     fi
 done
@@ -31,12 +43,17 @@ if ! git diff --quiet "$rev" -- src scripts/graph_benchmark.py scripts/slurm con
     echo "Commit benchmark changes before submission. Tasks use the committed snapshot." >&2
     exit 1
 fi
-root=${BENCH_ROOT:-runs/reddit-graph-v1}
+if [[ $suite == --reddit-spread ]]; then
+    git ls-files --error-unmatch src/empool_benchmarks/graph_budget.py \
+        src/empool_benchmarks/graph/{spread,spread_incremental,spread_jobs}.py \
+        configs/benchmarks/reddit-graph-spread-v1.json >/dev/null
+fi
+root=${BENCH_ROOT:-runs/$name-v1}
 mkdir -p "$root" runs/slurm
 root=$(cd "$root" && pwd -P)
-.venv/bin/python scripts/graph_benchmark.py plan --reddit --root "$root"
+.venv/bin/python scripts/graph_benchmark.py plan "$suite" --root "$root"
 [[ $(git rev-parse HEAD) == "$rev" ]] || { echo "HEAD changed while planning" >&2; exit 1; }
-cmd=(sbatch "$@" --array="$cases%$parallel" scripts/slurm/reddit_graph.sbatch "$root" "$rev")
+cmd=(sbatch "$@" "${extra[@]}" --array="$cases%$parallel" scripts/slurm/reddit_graph.sbatch "$root" "$rev" "$suite")
 if (( dry_run )); then
     printf '%q ' "${cmd[@]}"
     printf '\n'

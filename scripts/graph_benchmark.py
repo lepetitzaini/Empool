@@ -15,6 +15,7 @@ from empool_benchmarks.graph_protocol import MAE, objective_for, published_cases
 
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
 REDDIT_SPEC = SPEC.with_name("reddit-graph-v1.json")
+REDDIT_SPREAD_SPEC = SPEC.with_name("reddit-graph-spread-v1.json")
 DENSE_SPEC = SPEC.with_name("zinc-graph-dense-v1.json")
 ASAP_SPEC = SPEC.with_name("zinc-graph-asap-v1.json")
 SPREAD_SPEC = SPEC.with_name("zinc-graph-spread-v1.json")
@@ -29,6 +30,11 @@ def read(path):
 def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
     if spec["protocol"] == "reddit-graph-v1" and spec != read(REDDIT_SPEC):
         raise ValueError("changed REDDIT-BINARY v1 protocol requires a new protocol name")
+    if spec["protocol"] == "reddit-graph-v1" and spread is not None:
+        if (dense is not None or asap is not None or spread != read(REDDIT_SPREAD_SPEC)
+                or spread["budget"] != dict(seconds=86400, workers=4)):
+            raise ValueError("expected frozen REDDIT-BINARY exact SpreadEdgePool extension")
+        return dict(revision=revision, spec={**spec, **spread}, cases=published_cases(spec, ("spread",)))
     if spec["protocol"] != "zinc-graph-v1":
         if any(x is not None for x in (dense, asap, spread)) or set(spec["sparse_methods"]) != set(METHODS):
             raise ValueError("expected the four sparse methods without ZINC extensions")
@@ -60,6 +66,8 @@ def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
 def collect(root, plan):
     from filelock import FileLock
 
+    from empool_benchmarks.graph_budget import total_seconds
+
     metric = objective_for(plan["spec"]).metric
     test_key, best_key = f"test_{metric}", f"best_val_{metric}"
     mean_key = f"mean_{test_key}"
@@ -74,11 +82,32 @@ def collect(root, plan):
                        **{best_key: None, test_key: None}, parameters=None, error="")
             if "fold" in case:
                 row["split_sha256"] = ""
+            peaks = []
             if metrics.exists():
                 for line in metrics.read_text(encoding="utf-8").splitlines(keepends=True):
                     if line.endswith("\n"):
-                        row["epochs"] = json.loads(line)["epoch"]
+                        epoch = json.loads(line)
+                        row["epochs"] = epoch["epoch"]
+                        if epoch.get("train_peak_allocated_bytes") is not None:
+                            peaks.append(epoch["train_peak_allocated_bytes"])
                 row["status"] = "partial"
+            if "budget" in plan["spec"]:
+                path = folder / "budget.json"
+                record = read(path) if path.exists() else {"status": "pending"}
+                progress = folder / "progress.json"
+                row.update(seconds=total_seconds(record), attempts=len(record.get("attempts", [])),
+                           peak_train_bytes=max(peaks, default=None),
+                           graphs=read(progress)["completed"] if progress.exists() else 0,
+                           **{f"{k}_seconds": record.get("phase_seconds", {}).get(k, 0.)
+                              for k in ("preprocessing", "training", "evaluation")})
+                if record["status"] != "done":
+                    row.update(status=record["status"], error=record.get("reason", ""))
+                    rows.append(row)
+                    print(f"{i:2} {folder.name} {row['status']} graphs={row['graphs']} "
+                          f"epoch={row['epochs']} seconds={row['seconds']:.1f} {row['error']}")
+                    continue
+                if not summary.exists():
+                    raise ValueError(f"missing completed summary: {folder}")
             if failure.exists():
                 row.update(status="failed", error=read(failure)["error"])
             elif summary.exists():
@@ -137,29 +166,42 @@ def load_case(spec, case, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("plan", "status", "run", "smoke"):
+    for name in ("plan", "status", "run", "smoke", "profile", "reconcile"):
         cmd = sub.add_parser(name)
         suite = cmd.add_mutually_exclusive_group()
         for option in ("dense", "asap", "spread"):
             suite.add_argument("--" + option, dest="suite", action="store_const", const=option,
                                help=f"use the separate {option} suite")
+        suite.add_argument("--reddit-spread", dest="suite", action="store_const", const="reddit-spread",
+                           help="exact REDDIT-BINARY SpreadEdgePool on ten published folds")
         suite.add_argument("--spec", type=Path, help="graph protocol JSON (defaults to ZINC)")
         suite.add_argument("--reddit", dest="spec", action="store_const", const=REDDIT_SPEC,
                            help="use the REDDIT-BINARY v1 sparse benchmark")
         if name == "smoke":
             cmd.add_argument("--pilot-epochs", type=int, default=0, metavar="N",
                               help="after REDDIT smoke, train N epochs per method on this fold (1..10)")
-            cmd.add_argument("--fold", type=int, help="published fold to smoke-test (default 0)")
-        if name != "smoke":
+        if name in ("smoke", "profile"):
+            cmd.add_argument("--fold", type=int, help="published fold (default 0)")
+        if name not in ("smoke", "profile"):
             cmd.add_argument("--root", type=Path)
-        if name in ("smoke", "run"):
+        if name in ("smoke", "run", "profile"):
             cmd.add_argument("--data-root", default="data")
+        if name in ("smoke", "run"):
             cmd.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-        if name == "run":
+        if name in ("run", "reconcile"):
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
-    config = args.spec or {"dense": DENSE_SPEC, "asap": ASAP_SPEC, "spread": SPREAD_SPEC, None: SPEC}[args.suite]
-    if args.action != "smoke" and args.root is None:
+    reddit_spread = args.suite == "reddit-spread"
+    if args.action in ("profile", "reconcile") and not reddit_spread:
+        parser.error("profile and reconcile require --reddit-spread")
+    if args.action == "profile":
+        args.device = "cpu"
+    if reddit_spread and getattr(args, "pilot_epochs", 0):
+        parser.error("use profile --reddit-spread for the isolated CPU profile")
+    configs = {None: SPEC, "dense": DENSE_SPEC, "asap": ASAP_SPEC,
+               "spread": SPREAD_SPEC, "reddit-spread": REDDIT_SPREAD_SPEC}
+    config = args.spec or configs[args.suite]
+    if args.action not in ("smoke", "profile") and args.root is None:
         args.root = Path("runs") / config.stem
     if args.action == "status":
         collect(args.root, read(args.root / "plan.json"))
@@ -171,8 +213,11 @@ def main():
                                 "configs/benchmarks"], cwd=ROOT)
         if dirty.returncode:
             parser.error("commit benchmark changes before creating or running a plan")
-    extension = {args.suite: read(config)} if args.suite else {}
-    plan = plan_for(read(args.spec or SPEC), revision, **extension)
+    if reddit_spread:
+        plan = plan_for(read(REDDIT_SPEC), revision, spread=read(config))
+    else:
+        extension = {args.suite: read(config)} if args.suite else {}
+        plan = plan_for(read(args.spec or SPEC), revision, **extension)
     spec = plan["spec"]
     if args.action == "smoke" and args.pilot_epochs:
         if spec["protocol"] != "reddit-graph-v1" or not 1 <= args.pilot_epochs <= 10:
@@ -195,17 +240,57 @@ def main():
             else:
                 print(i, case["method"], case["seed"])
         return
-    if args.action == "run":
+    if args.action in ("run", "reconcile"):
         if not 0 <= args.index < len(plan["cases"]):
             parser.error("index outside plan")
         if read(args.root / "plan.json") != plan:
             parser.error("checkout or config differs from plan")
+        if reddit_spread:
+            from empool_benchmarks.graph_budget import reconcile, supervise
+
+            folder = args.root / run_name(**plan["cases"][args.index])
+            if args.action == "reconcile":
+                reconcile(folder)
+                return
+            if args.device != "cuda":
+                parser.error("REDDIT SpreadEdgePool production requires CUDA")
+            if os.environ.get("EMPOOL_BUDGET_PARENT") != str(os.getppid()):
+                command = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+                status = supervise(folder, spec["budget"]["seconds"], command)
+                if status not in ("done", "paused"):
+                    raise SystemExit(1)
+                return
+            try:
+                execute(args, plan, reddit_spread)
+            except Exception as error:
+                import torch
+                from empool_benchmarks.graph_budget import _save
+
+                status = "failed"
+                if isinstance(error, torch.cuda.OutOfMemoryError):
+                    status = "OOM (GPU)"
+                elif isinstance(error, MemoryError):
+                    status = "OOM (CPU)"
+                _save(folder / "outcome.json", dict(status=status, error=repr(error)))
+                raise
+            return
+    execute(args, plan, reddit_spread)
+
+
+def execute(args, plan, reddit_spread):
+    spec, revision = plan["spec"], plan["revision"]
     # These must be set before importing torch or initializing any CUDA context.
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
     from empool_benchmarks.graph.training import deterministic_device, fit, smoke
 
     device = deterministic_device(args.device)
+    if reddit_spread and args.action == "run":
+        import torch
+
+        gpu = torch.cuda.get_device_properties(device)
+        if "A100" not in gpu.name or not 78 * 2**30 <= gpu.total_memory <= 81 * 2**30:
+            raise RuntimeError(f"production requires an 80 GB A100, got {gpu.name} ({gpu.total_memory} bytes)")
     if args.action == "run":
         case = plan["cases"][args.index]
     else:
@@ -215,7 +300,12 @@ def main():
             if case is None:
                 parser.error("fold outside plan")
     data = load_case(spec, case, args.data_root)
-    if args.action == "smoke":
+    if args.action in ("smoke", "profile"):
+        if reddit_spread:
+            from empool_benchmarks.graph.preflight import spread_preflight
+
+            spread_preflight(data, plan, case, device, profile=args.action == "profile")
+            return
         if spec["protocol"] == "reddit-graph-v1":
             from empool_benchmarks.graph.preflight import reddit_preflight
 

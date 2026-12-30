@@ -70,3 +70,83 @@ The default result root is runs/reddit-graph-v1. Status refreshes results.csv
 and aggregate.csv. To use a new revision, choose a fresh BENCH_ROOT and
 pass the same directory to status with --root. Do not mix revisions in one
 aggregate. No dense, ASAP, SpreadEdgePool or Empool runs are in this array.
+
+B-10c. Exact SpreadEdgePool
+---------------------------
+
+The separate --reddit-spread plan extends this same REDDIT-BINARY protocol.
+Index f uses published fold f and seed f, for ten cases. Each graph uses
+its own topology only. Both stages target half the incoming nodes, using
+the original dense scorer through 64 input vertices and B-10b incremental
+scoring above 64 (128 rows per block). The 8192-node safety check rejects
+an unexpected dataset without truncating or dropping any graph. The
+distance approximation is never substituted. ZINC keeps its existing
+configuration and the 40-case REDDIT array keeps its original mapping.
+
+After preparing the data as above, use an interactive allocation with
+four cores. The CPU profile is optional and can take a long time::
+
+    unset LD_LIBRARY_PATH LD_PRELOAD PYTHONPATH
+    export PYTHONHASHSEED=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    .venv/bin/python scripts/graph_benchmark.py smoke --reddit-spread --fold 0 --device cuda
+    .venv/bin/python scripts/graph_benchmark.py profile --reddit-spread --fold 0
+
+Smoke uses small training and validation graphs, including an incremental
+training example when available. It checks identical shared initialization
+with the identity control and repeats training and validation with the
+prepared tables. Production repeats verification on the usual batches.
+The profile selects training graphs at the 25th, 50th, 75th, 90th, 95th
+and 100th vertex-count percentiles. Individual worker durations are in
+spread-profile.json. Neither check batches test examples or supplies any
+cache to production. Both use runs/reddit-spread-preflight. Profile times
+are diagnostic only and do not establish a timeout.
+
+On the login node, inspect the plan, submit fold zero first, then submit
+the remaining cases when ready. The last two submission commands are
+independent. Omit CASES to submit all ten at once::
+
+    bash scripts/slurm/submit_reddit_graph.sh --spread --dry-run
+    CASES=0 bash scripts/slurm/submit_reddit_graph.sh --spread
+    .venv/bin/python scripts/graph_benchmark.py status --reddit-spread
+    CASES=1-9 bash scripts/slurm/submit_reddit_graph.sh --spread
+
+The dedicated root is runs/reddit-graph-spread-v1. Commit the patch before
+planning. Place --spread first, followed by optional --dry-run and site
+flags. Use the same BENCH_ROOT, --root and commit across retries. Two
+array tasks can run in parallel, each with one GPU (80 GB A100 checked
+at runtime), four CPU cores and 16 GiB of host memory. Each task keeps
+its GPU allocation during CPU preprocessing. The job starts up to four
+CPU workers with single-threaded numerical libraries. The parent commits
+per-graph parts atomically. Each part is bound to the graph index, seed,
+topology, options, revision and library versions. Completed parts are
+reused on retry, then the completed hierarchy is saved in spread.pt.
+An interrupted graph or epoch restarts from its last completed boundary.
+
+Each fold has 86400 seconds of cumulative wall time across attempts.
+The clock starts with the supervisor launching the worker and covers
+imports, dataset loading, method preprocessing, smoke, training, validation,
+checkpoints, test evaluation and worker shutdown. Queue time, external
+preflight and Slurm shell setup are excluded. Parallel worker times overlap.
+Use budget.json for cumulative timing, including failed attempts, and
+results.csv for phase totals after each attempt. Training time there
+includes validation and checkpoints. The seconds field in spread.json
+measures only the final cache-building attempt. The status display adds
+an estimate of current elapsed time while a worker is active.
+
+Slurm requests six hours by default. Its advance warning pauses the case.
+Resubmit paused indices explicitly, for example with CASES=0 and --spread.
+A pause consumes elapsed time and leaves the remainder available. A hard
+kill may leave a running marker. Once the job has ended, reconcile that
+index against the matching sacct record before retrying::
+
+    .venv/bin/python scripts/graph_benchmark.py reconcile --reddit-spread --index 0
+    .venv/bin/python scripts/graph_benchmark.py status --reddit-spread
+
+For a lost supervisor the conservative charge is the allocation's full
+ElapsedRaw. A failed worker can also be reconciled if Slurm confirms
+OUT_OF_MEMORY. Only a CUDA OOM exception counts as OOM (GPU). MemoryError
+and confirmed Slurm memory kills count as OOM (CPU). Generic crashes
+remain failures. TIME requires an exhausted cumulative budget. Terminal
+cases cannot be restarted in this plan. Only ten completed folds produce
+a mean and sample standard deviation. Keep any approximate method in a
+separate ten-fold plan.
