@@ -1,5 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=zinc-graph
+#SBATCH --account=recsys-y8xnv0gztug-default-gpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
