@@ -40,9 +40,10 @@ def test_matches_weighted_pyg_forward(weighted):
     torch.testing.assert_close(_adj(len(y), out.edge_index, out.edge_weight), _adj(len(y), ei, ew))
 
 
-def test_two_stage_adjacency_gradient():
+@pytest.mark.parametrize("packed", [False, True])
+def test_two_stage_adjacency_gradient(packed):
     torch.manual_seed(23)
-    first, second = make_sparse_pools("asap", 4)
+    first, second = make_sparse_pools("asap", 4, packed=packed)
     assert set(first.parameters()).isdisjoint(second.parameters())
     # Every selected pair is within three hops on a seven-cycle.
     nodes = torch.arange(7)
@@ -74,3 +75,46 @@ def test_edgeless_graphs_and_capacity():
         op(x, edges, torch.zeros(4, dtype=torch.long))
     with pytest.raises(ValueError, match="ratio"):
         ASAPPool(3, ratio=1.)
+
+
+def test_packed_coarsening_matches_padded_values_and_gradients():
+    from empool_benchmarks.graph.asap import _coarsen, _coarsen_packed
+
+    # Interleaved vertices, duplicate arcs, unequal cluster counts and an
+    # isolated singleton between two nonempty graph outputs.
+    batch = torch.tensor([0, 2, 0, 1, 2, 0, 2, 2, 2])
+    sizes = batch.bincount()
+    perm = torch.tensor([5, 0, 3, 6, 1, 8])
+    arcs = torch.tensor([[0, 2, 2, 1, 4, 6, 7, 8], [2, 5, 5, 4, 6, 7, 8, 1]])
+    edges = torch.cat((arcs, arcs.flip(0), torch.arange(9).repeat(2, 1)), dim=1)
+    w = torch.linspace(.25, 1.5, edges.size(1), dtype=torch.float64, requires_grad=True)
+    att = torch.linspace(.7, .1, edges.size(1), dtype=torch.float64, requires_grad=True)
+    ref = _coarsen(edges, w, att, batch, sizes, 5, perm)
+    out = _coarsen_packed(edges, w, att, batch, sizes, perm)
+    assert torch.equal(ref[0], out[0]) and torch.equal(ref[2], out[2])
+    torch.testing.assert_close(ref[1], out[1])
+    grads = [torch.autograd.grad(y[1].square().sum(), (w, att)) for y in (ref, out)]
+    for a, b in zip(*grads):
+        assert a.abs().sum() > 0
+        torch.testing.assert_close(a, b)
+
+
+def test_packed_mixed_sizes_above_zinc_bound():
+    torch.manual_seed(18)
+    batch = torch.repeat_interleave(torch.arange(3), torch.tensor([1, 67, 5]))
+    ids = torch.arange(1, 68)
+    arcs = torch.stack((ids, ids.roll(1)))
+    edges = torch.cat((arcs, arcs.flip(0)), dim=1)
+    x = torch.randn(len(batch), 4)
+    packed = ASAPPool(4, max_nodes=67, packed=True)
+    ref = ASAPPool(4, max_nodes=67)
+    ref.load_state_dict(packed.state_dict())
+    actual = packed(x, edges, batch)
+    expected = ref(x, edges, batch)
+    actual.validate(3, 4)
+    assert actual.batch.bincount().tolist() == [1, 34, 3]
+    assert torch.equal(actual.edge_index, expected.edge_index)
+    torch.testing.assert_close(actual.edge_weight, expected.edge_weight)
+    torch.testing.assert_close(actual.x, expected.x)
+    singleton = packed(x[:3], edges[:, :0], torch.arange(3))
+    assert singleton.edge_index.shape == (2, 0) and singleton.edge_weight.numel() == 0

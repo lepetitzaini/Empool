@@ -150,3 +150,46 @@ remain failures. TIME requires an exhausted cumulative budget. Terminal
 cases cannot be restarted in this plan. Only ten completed folds produce
 a mean and sample standard deviation. Keep any approximate method in a
 separate ten-fold plan.
+
+B-11. Weighted ASAP
+-------------------
+
+Use --reddit-asap for REDDIT-BINARY. The existing --asap Python option
+still selects ZINC. The new plan uses the same ten published folds, seeds,
+constant node features, GCN, optimization schedule and validation rule as
+the four sparse controls. Both ASAP layers target half the current nodes.
+The only change to coarsening is storage and evaluation of the weighted
+matrix products. Each graph computes S^T A S at its own dimensions, retaining
+gradients through the assignment and adjacency. No edges are pruned for
+memory reasons. Inputs above 8192 vertices raise an error. Dense products
+and the resulting pooled edge lists can still use substantial memory.
+
+Run from the repository root on an interactive GPU after preparing the
+same REDDIT data as above::
+
+    unset LD_LIBRARY_PATH LD_PRELOAD PYTHONPATH
+    export PYTHONHASHSEED=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    .venv/bin/python scripts/graph_benchmark.py smoke --reddit-asap --device cuda --fold 0 --pilot-epochs 5
+
+The checks replay ordinary batches and the largest training graphs, and
+compare the shared initialization with the identity model. Smoke reports,
+peak allocated CUDA memory and validation-only pilot logs are under
+runs/reddit-asap-preflight. Examine the largest batch and pilot timings
+before launching the ten folds. The pilot never supplies production weights.
+
+On the login node, use the same committed checkout. The submission script
+takes --asap first and uses the gpu partition with the account specified
+in reddit_graph.sbatch. A dry run creates the plan without submitting jobs::
+
+    bash scripts/slurm/submit_reddit_graph.sh --asap --dry-run
+    bash scripts/slurm/submit_reddit_graph.sh --asap
+    .venv/bin/python scripts/graph_benchmark.py status --reddit-asap
+
+The default array is 0-9%2. Task f trains ASAP for fold f with seed f.
+Results go to runs/reddit-graph-asap-v1 and logs to runs/slurm with the
+reddit-graph-asap prefix. The six-hour allocation, 24-hour cumulative limit,
+A100 check and terminal states follow B-10c. ASAP has no offline hierarchy
+cache. Use CASES=0 with the submission command to resume a paused first fold.
+If Slurm killed the supervisor, reconcile the corresponding index first::
+
+    .venv/bin/python scripts/graph_benchmark.py reconcile --reddit-asap --index 0

@@ -24,7 +24,7 @@ git archive "$EMPOOL_GRAPH_SNAPSHOT" src scripts/graph_benchmark.py configs/benc
 echo "commit=$EMPOOL_GRAPH_SNAPSHOT host=$(hostname) task=$SLURM_ARRAY_TASK_ID"
 runner=(.venv/bin/python "$tmp/scripts/graph_benchmark.py")
 suite=${3:---reddit}
-if [[ $suite == --reddit-spread ]]; then
+if [[ $suite == --reddit-spread || $suite == --reddit-asap ]]; then
     # Slurm delivers the advance warning only to this shell. The Python
     # supervisor stops the process group and records this attempt's time.
     child=

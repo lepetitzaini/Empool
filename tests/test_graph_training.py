@@ -495,3 +495,53 @@ def test_reddit_spread_resume_and_paired_smoke(tmp_path, tu_data):
     assert report["check"]["initial_shared"] == tr.state_digest(
         tr.build_model(tu_data.info, spec, "identity", 0), shared=True)
     assert not (smoke / "summary.json").exists()
+
+
+def test_reddit_asap_plan_and_pilot(tmp_path, tu_data, monkeypatch):
+    import sys
+    from empool_benchmarks.graph.preflight import reddit_preflight
+
+    base = CLI["read"](CLI["REDDIT_SPEC"])
+    extension = CLI["read"](CLI["REDDIT_ASAP_SPEC"])
+    monkeypatch.setenv("EMPOOL_GRAPH_SNAPSHOT", "fixture")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["graph_benchmark.py", "plan", "--reddit-asap"])
+    CLI["main"]()
+    root = tmp_path / "runs/reddit-graph-asap-v1"
+    plan = CLI["read"](root / "plan.json")
+    assert plan["cases"] == [dict(method="asap", fold=f, seed=f) for f in range(10)]
+    assert plan["spec"] == {**base, "budget": {"seconds": 86400}, "sparse_methods": {
+        **base["sparse_methods"], "asap": {"ratio": .5, "max_nodes": 8192, "packed": True}}}
+    assert len(CLI["plan_for"](base, "fixture")["cases"]) == 40
+    assert CLI["read"](CLI["ASAP_SPEC"])["asap"]["max_nodes"] == 64
+    with pytest.raises(ValueError, match="ASAP"):
+        CLI["plan_for"](base, "fixture", asap=extension, spread=CLI["read"](CLI["REDDIT_SPREAD_SPEC"]))
+    with pytest.raises(ValueError, match="ASAP"):
+        CLI["plan_for"](base, "fixture", asap=CLI["read"](CLI["ASAP_SPEC"]))
+
+    original = tu_data.store.batch
+
+    def check_batch(ids):
+        assert set(ids.tolist()).isdisjoint(tu_data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(tu_data.store, "batch", check_batch)
+    preflight = reddit_preflight(tu_data, plan, 0, tr.deterministic_device("cpu"),
+                                 root=tmp_path / "preflight", pilot_epochs=1)
+    report = CLI["read"](preflight / "smoke.json")
+    assert set(report["methods"]) == {"asap"}
+    for kind in ("regular", "largest"):
+        assert report["methods"]["asap"][kind]["initial_shared"] == report["identity_initial_shared"]
+    pilot = preflight / "pilot/asap-f0-s0"
+    assert (pilot / "last.pt").exists() and not (pilot / "summary.json").exists()
+    assert not (root / "asap-f0-s0").exists()
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_reddit_asap_deterministic_cuda(tu_data):
+    spec = CLI["plan_for"](CLI["read"](CLI["REDDIT_SPEC"]), "fixture",
+                           asap=CLI["read"](CLI["REDDIT_ASAP_SPEC"]))["spec"]
+    replay = tr.smoke(tu_data, spec, "asap", 0, tr.deterministic_device("cuda"))
+    identity = tr.build_model(tu_data.info, spec, "identity", 0)
+    assert replay["initial_shared"] == tr.state_digest(identity, shared=True)

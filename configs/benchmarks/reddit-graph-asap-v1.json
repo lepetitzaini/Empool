@@ -1,0 +1,4 @@
+{
+  "asap": {"ratio": 0.5, "max_nodes": 8192, "packed": true},
+  "budget": {"seconds": 86400}
+}

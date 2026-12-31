@@ -52,9 +52,10 @@ def test_reconcile_hard_kill(tmp_path, monkeypatch, result, expected):
         budget.reconcile(tmp_path)
 
 
-def test_exhausted_case_cannot_publish_partial_accuracy(tmp_path):
-    plan = CLI["plan_for"](CLI["read"](CLI["REDDIT_SPEC"]), "rev",
-                           spread=CLI["read"](CLI["REDDIT_SPREAD_SPEC"]))
+@pytest.mark.parametrize("method", ["asap", "spread"])
+def test_exhausted_case_cannot_publish_partial_accuracy(tmp_path, method):
+    extension = CLI["read"](CLI[f"REDDIT_{method.upper()}_SPEC"])
+    plan = CLI["plan_for"](CLI["read"](CLI["REDDIT_SPEC"]), "rev", **{method: extension})
     for i, case in enumerate(plan["cases"]):
         folder = tmp_path / CLI["run_name"](**case)
         folder.mkdir()

@@ -1,4 +1,4 @@
-"""ASAP for small graphs, with differentiable weighted coarsening."""
+"""ASAP for disjoint graphs, with differentiable weighted coarsening."""
 from __future__ import annotations
 
 import torch
@@ -40,19 +40,65 @@ def _coarsen(edges, weights, attention, batch, sizes, width, perm):
     return edges, coarse[graph, i, j], pooled_batch
 
 
+def _coarsen_packed(edges, weights, attention, batch, sizes, perm):
+    """Compute the same weighted S^T A S with no cross-graph padding.
+
+    Pack adjacency and assignment values into two flat buffers. Each graph
+    uses its own square adjacency and rectangular assignment. The order of
+    selected centres and the row-major COO output match the padded path.
+    """
+    pooled_batch = batch[perm]
+    counts = torch.bincount(pooled_batch, minlength=sizes.numel())
+    starts = counts.cumsum(0) - counts
+    local = batch.argsort(stable=True).argsort() - (sizes.cumsum(0) - sizes)[batch]
+    src, dst = edges
+    graph = batch[src]
+    a_len, s_len = sizes.square(), sizes * counts
+    a_base = a_len.cumsum(0) - a_len
+    s_base = s_len.cumsum(0) - s_len
+    a_index = a_base[graph] + local[src] * sizes[graph] + local[dst]
+    columns = torch.arange(perm.numel(), device=batch.device) - starts[pooled_batch]
+    col = batch.new_full(batch.shape, -1).index_copy(0, perm, columns)[dst]
+    keep = col >= 0
+    s_index = (s_base[graph] + local[src] * counts[graph] + col)[keep]
+
+    shapes = torch.stack((sizes, counts), dim=1).tolist()
+    a_parts = [n * n for n, _ in shapes]
+    s_parts = [n * k for n, k in shapes]
+    adj = weights.new_zeros(sum(a_parts)).index_add(0, a_index, weights)
+    assignment = attention.new_zeros(sum(s_parts)).index_add(0, s_index, attention[keep])
+    blocks = []
+    for (n, k), a, s in zip(shapes, adj.split(a_parts), assignment.split(s_parts)):
+        s = s.view(n, k)
+        blocks.append((s.T @ (a.view(n, n) @ s)).flatten())
+
+    # Extract nonzeros once for the entire batch. Skip the diagonal, since
+    # the next GCN adds its own unit self-loops.
+    coarse = torch.cat(blocks)
+    flat = coarse.nonzero().flatten()
+    ends = counts.square().cumsum(0)
+    graph = torch.bucketize(flat, ends, right=True)
+    offset = flat - (ends - counts.square())[graph]
+    i, j = offset // counts[graph], offset % counts[graph]
+    keep = i != j
+    out = torch.stack((starts[graph] + i, starts[graph] + j))
+    return out[:, keep], coarse[flat[keep]], pooled_batch
+
+
 class ASAPPool(PoolingOperator):
     """Use PyG's default ASAP modules with explicit unit input weights.
 
     Keep PyG's local attention, LEConv fitness and selection. Replace the
-    sparse-sparse product with small batched dense products so gradients
+    sparse-sparse product with differentiable dense products so gradients
     through pooled weights reach both attention and the previous stage.
     """
 
-    def __init__(self, channels: int, ratio: float = 0.5, max_nodes: int = 64):
+    def __init__(self, channels: int, ratio: float = 0.5, max_nodes: int = 64, *, packed: bool = False):
         super().__init__()
         if not isinstance(max_nodes, int) or max_nodes < 1 or not 0 < ratio < 1:
             raise ValueError("need positive integer max_nodes and 0 < ratio < 1")
         self.max_nodes = max_nodes
+        self.packed = packed
         self.pool = ASAPooling(channels, ratio=float(ratio), dropout=0., add_self_loops=False)
 
     def forward(self, x, edge_index, batch, edge_weight=None, *, state=None, graph_ids=None):
@@ -77,5 +123,8 @@ class ASAPPool(PoolingOperator):
         fitness = self.pool.gnn_score(features, edges).sigmoid().flatten()
         perm = self.pool.select(fitness, batch).node_index
         pooled = features[perm] * fitness[perm, None]
-        edges, weights, pooled_batch = _coarsen(edges, weights, attention, batch, sizes, width, perm)
+        if self.packed:
+            edges, weights, pooled_batch = _coarsen_packed(edges, weights, attention, batch, sizes, perm)
+        else:
+            edges, weights, pooled_batch = _coarsen(edges, weights, attention, batch, sizes, width, perm)
         return PoolingResult(pooled, edges, pooled_batch, weights)
