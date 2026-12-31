@@ -15,6 +15,7 @@ from empool_benchmarks.graph_protocol import MAE, objective_for, published_cases
 
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
 REDDIT_SPEC = SPEC.with_name("reddit-graph-v1.json")
+REDDIT_DENSE_SPEC = SPEC.with_name("reddit-graph-dense-v1.json")
 REDDIT_ASAP_SPEC = SPEC.with_name("reddit-graph-asap-v1.json")
 REDDIT_SPREAD_SPEC = SPEC.with_name("reddit-graph-spread-v1.json")
 DENSE_SPEC = SPEC.with_name("zinc-graph-dense-v1.json")
@@ -43,6 +44,13 @@ def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
                 or spread["budget"] != dict(seconds=86400, workers=4)):
             raise ValueError("expected frozen REDDIT-BINARY exact SpreadEdgePool extension")
         return dict(revision=revision, spec={**spec, **spread}, cases=published_cases(spec, ("spread",)))
+    if spec["protocol"] == "reddit-graph-v1" and dense is not None:
+        if (dense != read(REDDIT_DENSE_SPEC) or set(dense) != {"dense_methods", "budget"}
+                or set(dense["dense_methods"]) != set(DENSE_METHODS)
+                or dense["budget"] != dict(seconds=86400)):
+            raise ValueError("expected frozen REDDIT-BINARY dense extension")
+        extended = {**spec, **dense}
+        return dict(revision=revision, spec=extended, cases=published_cases(extended, DENSE_METHODS))
     if spec["protocol"] != "zinc-graph-v1":
         if any(x is not None for x in (dense, asap, spread)) or set(spec["sparse_methods"]) != set(METHODS):
             raise ValueError("expected the four sparse methods without ZINC extensions")
@@ -183,6 +191,8 @@ def main():
         for option in ("dense", "asap", "spread"):
             suite.add_argument("--" + option, dest="suite", action="store_const", const=option,
                                help=f"use the separate {option} suite")
+        suite.add_argument("--reddit-dense", dest="suite", action="store_const", const="reddit-dense",
+                           help="DiffPool and MinCutPool on ten published REDDIT-BINARY folds")
         suite.add_argument("--reddit-asap", dest="suite", action="store_const", const="reddit-asap",
                            help="weighted ASAP on ten published REDDIT-BINARY folds")
         suite.add_argument("--reddit-spread", dest="suite", action="store_const", const="reddit-spread",
@@ -205,8 +215,8 @@ def main():
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
     reddit_spread = args.suite == "reddit-spread"
-    if args.action == "reconcile" and args.suite not in ("reddit-asap", "reddit-spread"):
-        parser.error("reconcile requires --reddit-asap or --reddit-spread")
+    if args.action == "reconcile" and args.suite not in ("reddit-dense", "reddit-asap", "reddit-spread"):
+        parser.error("reconcile requires --reddit-dense, --reddit-asap or --reddit-spread")
     if args.action == "profile" and not reddit_spread:
         parser.error("profile requires --reddit-spread")
     if args.action == "profile":
@@ -214,7 +224,8 @@ def main():
     if reddit_spread and getattr(args, "pilot_epochs", 0):
         parser.error("use profile --reddit-spread for the isolated CPU profile")
     configs = {None: SPEC, "dense": DENSE_SPEC, "asap": ASAP_SPEC,
-               "reddit-asap": REDDIT_ASAP_SPEC, "spread": SPREAD_SPEC, "reddit-spread": REDDIT_SPREAD_SPEC}
+               "reddit-dense": REDDIT_DENSE_SPEC, "reddit-asap": REDDIT_ASAP_SPEC,
+               "spread": SPREAD_SPEC, "reddit-spread": REDDIT_SPREAD_SPEC}
     config = args.spec or configs[args.suite]
     if args.action not in ("smoke", "profile") and args.root is None:
         args.root = Path("runs") / config.stem
@@ -228,10 +239,9 @@ def main():
                                 "configs/benchmarks"], cwd=ROOT)
         if dirty.returncode:
             parser.error("commit benchmark changes before creating or running a plan")
-    if args.suite == "reddit-asap":
-        plan = plan_for(read(REDDIT_SPEC), revision, asap=read(config))
-    elif reddit_spread:
-        plan = plan_for(read(REDDIT_SPEC), revision, spread=read(config))
+    if args.suite and args.suite.startswith("reddit-"):
+        extension = {args.suite.removeprefix("reddit-"): read(config)}
+        plan = plan_for(read(REDDIT_SPEC), revision, **extension)
     else:
         extension = {args.suite: read(config)} if args.suite else {}
         plan = plan_for(read(args.spec or SPEC), revision, **extension)
@@ -326,7 +336,7 @@ def execute(args, plan, reddit_spread):
         if spec["protocol"] == "reddit-graph-v1":
             from empool_benchmarks.graph.preflight import reddit_preflight
 
-            root = "reddit-asap-preflight" if args.suite == "reddit-asap" else "reddit-preflight"
+            root = (args.suite or "reddit") + "-preflight"
             reddit_preflight(data, plan, case["fold"], device, pilot_epochs=args.pilot_epochs,
                              root=Path("runs") / root)
             return

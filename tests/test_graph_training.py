@@ -545,3 +545,63 @@ def test_reddit_asap_deterministic_cuda(tu_data):
     replay = tr.smoke(tu_data, spec, "asap", 0, tr.deterministic_device("cuda"))
     identity = tr.build_model(tu_data.info, spec, "identity", 0)
     assert replay["initial_shared"] == tr.state_digest(identity, shared=True)
+
+
+def test_reddit_dense_plan_and_pilot(tmp_path, tu_data, monkeypatch):
+    import sys
+    from empool_benchmarks.graph.preflight import reddit_preflight
+
+    base = CLI["read"](CLI["REDDIT_SPEC"])
+    extension = CLI["read"](CLI["REDDIT_DENSE_SPEC"])
+    zinc = CLI["read"](CLI["DENSE_SPEC"])
+    methods = ("diffpool", "mincut")
+    monkeypatch.setenv("EMPOOL_GRAPH_SNAPSHOT", "fixture")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["graph_benchmark.py", "plan", "--reddit-dense"])
+    CLI["main"]()
+    root = tmp_path / "runs/reddit-graph-dense-v1"
+    plan = CLI["read"](root / "plan.json")
+    assert plan["cases"] == [dict(method=m, fold=f, seed=f) for f in range(10) for m in methods]
+    assert plan["spec"] == {**base, "budget": {"seconds": 86400}, "dense_methods": {
+        m: {**zinc[m], "max_nodes": 8192, "packed": True} for m in methods}}
+    assert "dense_methods" not in CLI["plan_for"](base, "fixture")["spec"]
+    with pytest.raises(ValueError, match="dense"):
+        CLI["plan_for"](base, "fixture", dense=zinc)
+    with pytest.raises(ValueError, match="dense"):
+        CLI["plan_for"](base, "fixture", dense={**extension, "budget": {"seconds": 1}})
+    for option in ("asap", "spread"):
+        extra = CLI["read"](CLI[f"REDDIT_{option.upper()}_SPEC"])
+        with pytest.raises(ValueError):
+            CLI["plan_for"](base, "fixture", dense=extension, **{option: extra})
+
+    original = tu_data.store.batch
+
+    def check_batch(ids):
+        assert set(ids.tolist()).isdisjoint(tu_data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(tu_data.store, "batch", check_batch)
+    folder = reddit_preflight(tu_data, plan, 0, tr.deterministic_device("cpu"),
+                              root=tmp_path / "preflight", pilot_epochs=1)
+    report = CLI["read"](folder / "smoke.json")
+    assert set(report["methods"]) == set(methods)
+    for method in methods:
+        for kind in ("regular", "largest"):
+            check = report["methods"][method][kind]
+            assert check["initial_shared"] == report["identity_initial_shared"]
+            assert set(check["train"]["aux_losses"]) == {
+                f"pool{i}.{key}" for i in range(2) for key in zinc[method]["weights"]}
+        pilot = folder / "pilot" / f"{method}-f0-s0"
+        assert (pilot / "last.pt").exists() and not (pilot / "summary.json").exists()
+        assert not (root / pilot.name).exists()
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("method", ["diffpool", "mincut"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_reddit_dense_deterministic_cuda(tu_data, method):
+    spec = CLI["plan_for"](CLI["read"](CLI["REDDIT_SPEC"]), "fixture",
+                           dense=CLI["read"](CLI["REDDIT_DENSE_SPEC"]))["spec"]
+    replay = tr.smoke(tu_data, spec, method, 0, tr.deterministic_device("cuda"))
+    identity = tr.build_model(tu_data.info, spec, "identity", 0)
+    assert replay["initial_shared"] == tr.state_digest(identity, shared=True)

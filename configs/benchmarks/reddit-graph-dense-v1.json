@@ -1,0 +1,17 @@
+{
+  "dense_methods": {
+    "diffpool": {
+      "max_nodes": 8192,
+      "ratio": 0.5,
+      "packed": true,
+      "weights": {"link": 1.0, "entropy": 1.0}
+    },
+    "mincut": {
+      "max_nodes": 8192,
+      "ratio": 0.5,
+      "packed": true,
+      "weights": {"cut": 1.0, "orthogonality": 1.0}
+    }
+  },
+  "budget": {"seconds": 86400}
+}

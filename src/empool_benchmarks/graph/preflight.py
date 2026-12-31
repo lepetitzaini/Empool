@@ -1,4 +1,4 @@
-"""REDDIT-BINARY sparse checks. Production runs always start from a fresh plan."""
+"""REDDIT-BINARY graph checks. Production runs always start from a fresh plan."""
 from dataclasses import replace
 from pathlib import Path
 from tempfile import mkdtemp
@@ -42,7 +42,7 @@ def reddit_preflight(data, plan, fold, device, *, pilot_epochs=0, root=Path("run
                   hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                   largest_train_ids=large.tolist(), largest_train_vertices=sizes, methods={})
     shared = set()
-    if [c["method"] for c in cases] == ["asap"]:
+    if not any(c["method"] == "identity" for c in cases):
         control = tr.build_model(data.info, spec, "identity", cases[0]["seed"])
         report["identity_initial_shared"] = tr.state_digest(control, shared=True)
         shared.add(report["identity_initial_shared"])

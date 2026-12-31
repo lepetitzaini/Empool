@@ -8,12 +8,13 @@ suite=--reddit
 name=reddit-graph
 max=39
 extra=()
-if [[ ${1:-} == --spread || ${1:-} == --asap ]]; then
+if [[ ${1:-} == --spread || ${1:-} == --asap || ${1:-} == --dense ]]; then
     method=${1#--}
     shift
     suite=--reddit-$method
     name=reddit-graph-$method
     max=9
+    if [[ $method == dense ]]; then max=19; fi
     extra=(--signal=B:USR1@180 --job-name="$name" --output="runs/slurm/$name-%A_%a.out"
            --error="runs/slurm/$name-%A_%a.err" --cpus-per-task=4 --mem=16G --gres=gpu:1)
 fi
@@ -44,9 +45,9 @@ if ! git diff --quiet "$rev" -- src scripts/graph_benchmark.py scripts/slurm con
     echo "Commit benchmark changes before submission. Tasks use the committed snapshot." >&2
     exit 1
 fi
-if [[ $suite == --reddit-asap ]]; then
+if [[ $suite == --reddit-asap || $suite == --reddit-dense ]]; then
     git ls-files --error-unmatch src/empool_benchmarks/graph_budget.py \
-        src/empool_benchmarks/graph/asap.py configs/benchmarks/reddit-graph-asap-v1.json >/dev/null
+        "src/empool_benchmarks/graph/$method.py" "configs/benchmarks/$name-v1.json" >/dev/null
     extra+=(--partition=gpu)
 elif [[ $suite == --reddit-spread ]]; then
     git ls-files --error-unmatch src/empool_benchmarks/graph_budget.py \

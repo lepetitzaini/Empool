@@ -61,7 +61,8 @@ def build_model(info, spec, method, seed, *, assignments=None):
     elif method in spec.get("dense_methods", {}):
         cfg = spec["dense_methods"][method]
         pools = make_dense_pools(method, opts["channels"], spec["stages"],
-                                 max_nodes=cfg["max_nodes"], ratio=cfg["ratio"])
+                                 max_nodes=cfg["max_nodes"], ratio=cfg["ratio"],
+                                 packed=cfg.get("packed", False))
     else:
         pools = make_sparse_pools(method, opts["channels"], spec["stages"],
                                   **spec["sparse_methods"][method])

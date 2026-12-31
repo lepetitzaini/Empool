@@ -75,3 +75,56 @@ def test_empty_edges_singletons_and_two_stages(method):
         assert all(torch.isfinite(p.grad).all() for p in pool.parameters())
     with pytest.raises(ValueError, match="max_nodes"):
         pools[0](x, edges, torch.zeros_like(batch))
+
+
+@pytest.mark.parametrize("operator", [DiffPool, MinCutPool])
+def test_packed_assignment_matches_coo_forward_and_backward(operator):
+    torch.manual_seed(12)
+    reference = operator(4, max_nodes=16).double()
+    packed = operator(4, max_nodes=16, packed=True).double()
+    # Exercise the post-aggregation bias as well as the default projection.
+    with torch.no_grad():
+        reference.assign.bias.normal_()
+    packed.load_state_dict(reference.state_dict())
+    batch = torch.tensor([0, 1, 0, 1, 0, 1, 1, 1, 2])
+    # Directed, weighted, parallel edges, genuine loops and an isolated singleton.
+    edges = torch.tensor([[0, 0, 2, 4, 1, 3, 5, 6, 7, 7],
+                          [2, 2, 4, 4, 3, 5, 6, 7, 1, 7]])
+    x = torch.randn(9, 4, dtype=torch.double, requires_grad=True)
+    w = torch.linspace(.2, 2., edges.size(1), dtype=torch.double, requires_grad=True)
+
+    def evaluate(op):
+        out = op(x, edges, batch, w)
+        out.validate(3, 4)
+        loss = out.x.square().sum() + out.edge_weight.square().sum() + sum(out.aux_losses.values())
+        grads = torch.autograd.grad(loss, (x, w, *op.parameters()))
+        return (out.batch, out.edge_index, out.x, out.edge_weight, out.aux_losses, grads)
+
+    torch.testing.assert_close(evaluate(packed), evaluate(reference), rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize("method", ["diffpool", "mincut"])
+def test_packed_stages_use_graph_specific_sizes(method, monkeypatch):
+    pools = make_dense_pools(method, 4, 2, max_nodes=8192, ratio=.5, packed=True)
+
+    def no_wide_messages(*args, **kwargs):
+        pytest.fail("packed assignment must not form per-edge logits")
+
+    for pool in pools:
+        monkeypatch.setattr(pool.assign, "forward", no_wide_messages)
+    x = torch.randn(134, 4, requires_grad=True)
+    batch = torch.tensor([0] * 5 + [1] * 129)
+    src = torch.cat([torch.arange(4), torch.arange(5, 133)])
+    edges = torch.stack([src, src + 1])
+    first = pools[0](x, edges, batch)
+    second = pools[1](first.x, first.edge_index, first.batch, first.edge_weight)
+    assert first.batch.bincount().tolist() == [3, 65]
+    assert second.batch.bincount().tolist() == [2, 33]
+    loss = second.x.square().sum() + sum(first.aux_losses.values()) + sum(second.aux_losses.values())
+    loss.backward()
+    assert torch.isfinite(x.grad).all()
+    for pool, active in zip(pools, (65, 33)):
+        grad = pool.assign.lin.weight.grad
+        assert torch.isfinite(grad).all()
+        assert grad[:active].abs().sum() > 0
+        assert grad[active:].count_nonzero() == 0

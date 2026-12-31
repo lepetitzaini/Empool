@@ -193,3 +193,52 @@ cache. Use CASES=0 with the submission command to resume a paused first fold.
 If Slurm killed the supervisor, reconcile the corresponding index first::
 
     .venv/bin/python scripts/graph_benchmark.py reconcile --reddit-asap --index 0
+
+B-12. DiffPool and MinCutPool
+-----------------------------
+
+Use --reddit-dense in Python. The Python option --dense still selects
+ZINC. Both REDDIT methods use the published folds, seed per fold, shared
+GCN, batch size eight, optimizer, schedule and validation rule of B-08.
+Each stage activates ceil(n/2) clusters for each graph independently.
+The 8192-node bound sets assignment head capacity, so it also affects
+parameter counts and initialization. Exceeding it raises an error.
+Padding follows the largest graph in the batch.
+
+Both stages use the ZINC auxiliary weights of one per term. DiffPool
+uses link reconstruction and entropy. MinCutPool uses the cut and
+orthogonality terms. Validation selection uses accuracy alone. The
+assignment GCN aggregates normalized features before projecting to
+the active output width. This avoids one wide message per edge and
+preserves the weighted operator up to floating-point roundoff. The
+shared GCN still receives every nonzero coarsened edge. Dense matrix
+products and the resulting edge lists can still be expensive.
+
+Check both methods on an interactive GPU from the repository root::
+
+    unset LD_LIBRARY_PATH LD_PRELOAD PYTHONPATH
+    export PYTHONHASHSEED=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    .venv/bin/python scripts/graph_benchmark.py smoke --reddit-dense --device cuda --fold 0 --pilot-epochs 5
+
+Inspect runs/reddit-dense-preflight for deterministic replay on regular
+and largest training batches, peak CUDA allocation, shared initialization
+against identity, and validation-only pilot logs. The largest batch is
+a stress test. Only production failures count towards benchmark outcomes.
+
+After smoke passes, use the same committed revision on the login node.
+Pass --dense first to the REDDIT submission script::
+
+    bash scripts/slurm/submit_reddit_graph.sh --dense --dry-run
+    bash scripts/slurm/submit_reddit_graph.sh --dense
+    .venv/bin/python scripts/graph_benchmark.py status --reddit-dense
+
+The default array is 0-19%2 on partition gpu with the account from
+reddit_graph.sbatch. For fold f and seed f, task 2f runs DiffPool and
+task 2f+1 runs MinCutPool. Each task gets its own GPU. Results go to
+runs/reddit-graph-dense-v1 and logs to runs/slurm. The six-hour Slurm
+allocation, 24-hour cumulative budget per case, A100 check and terminal
+states follow B-10c. Resume paused cases with CASES, for example
+CASES=0,1 for both methods on fold zero. After a hard scheduler kill,
+reconcile the affected index before resubmission::
+
+    .venv/bin/python scripts/graph_benchmark.py reconcile --reddit-dense --index 0

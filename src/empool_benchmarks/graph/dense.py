@@ -36,14 +36,26 @@ def _unpack(features, adj, active, losses):
 class _AssignmentPool(PoolingOperator):
     """Graph convolution produces logits, with a per-graph active prefix."""
 
-    def __init__(self, channels: int, max_nodes: int, ratio: float = 0.5):
+    def __init__(self, channels: int, max_nodes: int, ratio: float = 0.5, *, packed: bool = False):
         super().__init__()
         if not isinstance(max_nodes, int) or max_nodes < 1 or not 0 < ratio < 1:
             raise ValueError("need positive integer max_nodes and 0 < ratio < 1")
         self.max_nodes = max_nodes
         self.ratio = ratio
+        self.packed = packed
         self.assign = GCNConv(channels, math.ceil(max_nodes * ratio), add_self_loops=False)
         self.register_buffer("counts", torch.tensor([math.ceil(n * ratio) for n in range(max_nodes + 1)]))
+
+    def _packed_logits(self, features, adj, pos, k):
+        """Evaluate the assignment GCN without a [num_edges, max_clusters] tensor."""
+        # Rows are sources. PyG uses incoming degrees for both endpoints.
+        # Aggregate before the bias-free projection. The extra I is local
+        # to this convolution, so genuine loops still enter S^T A S once.
+        scale = (1 + adj.sum(dim=1)).rsqrt().unsqueeze(-1)
+        scaled = features * scale
+        messages = (adj.transpose(1, 2) @ scaled + scaled) * scale
+        real = messages.flatten(0, 1).index_select(0, pos)
+        return torch.nn.functional.linear(real, self.assign.lin.weight[:k], self.assign.bias[:k])
 
     def forward(self, x, edge_index, batch, edge_weight=None, *, state=None, graph_ids=None):
         if not batch.numel():
@@ -55,11 +67,13 @@ class _AssignmentPool(PoolingOperator):
         k = math.ceil(width * self.ratio)
         active = torch.arange(k, device=x.device)[None, :] < self.counts[sizes, None]
         weights = x.new_ones(edge_index.size(1)) if edge_weight is None else edge_weight.to(x.dtype)
-        # The extra diagonal belongs only to the assignment GCN.
-        edges, w = add_self_loops(edge_index, weights, num_nodes=x.size(0))
-        logits = self.assign(x, edges, w)[:, :k]
-        prob = logits.masked_fill(~active[batch], -torch.inf).softmax(-1)
         features, adj, pos = _pack(x, edge_index, batch, weights, sizes, width)
+        if self.packed:
+            logits = self._packed_logits(features, adj, pos, k)
+        else:
+            edges, w = add_self_loops(edge_index, weights, num_nodes=x.size(0))
+            logits = self.assign(x, edges, w)[:, :k]
+        prob = logits.masked_fill(~active[batch], -torch.inf).softmax(-1)
         s = x.new_zeros(len(sizes) * width, k).index_copy(0, pos, prob).view(-1, width, k)
         st = s.transpose(1, 2)
         pooled = st @ features
@@ -98,12 +112,13 @@ class MinCutPool(_AssignmentPool):
         return normalized, {"cut": cut.mean(), "orthogonality": ortho.mean()}
 
 
-def make_dense_pools(method: str, channels: int, stages: int, *, max_nodes: int, ratio: float):
+def make_dense_pools(method: str, channels: int, stages: int, *, max_nodes: int,
+                     ratio: float, packed: bool = False):
     operators = {"diffpool": DiffPool, "mincut": MinCutPool}
     if method not in operators or stages < 1:
         raise ValueError("expected diffpool or mincut and at least one stage")
     pools = []
     for _ in range(stages):
-        pools.append(operators[method](channels, max_nodes, ratio))
+        pools.append(operators[method](channels, max_nodes, ratio, packed=packed))
         max_nodes = math.ceil(max_nodes * ratio)
     return pools
