@@ -23,11 +23,12 @@ class Objective:
 
 MAE = Objective("l1", "mae", "mae", False)
 CLASSIFICATION = Objective("ce", "accuracy", "ce", True)
+BINARY = Objective("bce", "rocauc", "bce", True)
 
 
 def objective_for(spec):
     loss = spec["training"]["loss"]
-    task = {"l1": MAE, "ce": CLASSIFICATION}.get(loss)
+    task = {"l1": MAE, "ce": CLASSIFICATION, "bce": BINARY}.get(loss)
     if task is None or spec["selection"] != task.selection:
         raise ValueError("unsupported graph loss or checkpoint selection")
     return task

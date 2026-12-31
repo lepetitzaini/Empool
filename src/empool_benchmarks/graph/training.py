@@ -17,7 +17,8 @@ from filelock import FileLock
 
 from Lefschetz.data.audit import preprocessing_sha256
 from Lefschetz.data.cache import atomic_path
-from ..graph_protocol import CLASSIFICATION, MAE, objective_for, run_name
+from ..graph_metrics import binary_rocauc
+from ..graph_protocol import BINARY, CLASSIFICATION, MAE, objective_for, run_name
 from .backbone import GCNBackbone
 from .dense import make_dense_pools
 from .sparse import make_sparse_pools
@@ -107,17 +108,23 @@ def _task(data, spec):
         if (y.shape != (len(data.store), 1) or y.dtype != torch.long
                 or y.min().item() < 0 or y.max().item() >= info.out_channels):
             raise ValueError("expected one valid integer class per graph")
+    elif task == BINARY:
+        y = data.store.y
+        if (info.task != "binary" or info.out_channels != 1 or y.shape != (len(data.store), 1)
+                or not y.is_floating_point() or not ((y == 0) | (y == 1)).all()):
+            raise ValueError("expected one finite binary target per graph")
     elif info.task != "regression" or info.out_channels != 1:
         raise ValueError("expected a graph regression dataset with one target")
     return task
 
 
-def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE):
+def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE, smoke_subset=False):
     if not len(ids):
         raise ValueError("empty graph split")
     model.train(optimizer is not None)
     total = torch.zeros((), dtype=torch.float64, device=device)
     correct = torch.zeros((), dtype=torch.long, device=device) if task == CLASSIFICATION else None
+    scores, targets = [], []
     weights = getattr(model, "aux_weights", {})
     auxiliary = {key: torch.zeros_like(total) for key in weights}
     counts = [[0, 0] for _ in range(1 + len(model.pools))]
@@ -137,6 +144,14 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE):
                 # Per-graph cross-entropy. Keep the batch dimension even for a singleton.
                 errors = -prediction.log_softmax(dim=1).gather(1, batch.y).squeeze(1)
                 correct += (prediction.detach().argmax(dim=1) == batch.y[:, 0]).sum()
+            elif task == BINARY:
+                if prediction.shape != (len(indices), 1) or batch.y.shape != prediction.shape:
+                    raise ValueError("expected [B,1] logits and binary targets")
+                errors = torch.nn.functional.binary_cross_entropy_with_logits(
+                    prediction, batch.y, reduction="none").squeeze(1)
+                # Preserve raw scores and their corresponding labels in the same order.
+                scores.append(prediction.detach())
+                targets.append(batch.y)
             else:
                 if prediction.shape != batch.y.shape:
                     raise ValueError("prediction/target shape mismatch")
@@ -158,6 +173,9 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE):
     result = {task.monitor: mean_loss, "graphs": len(ids)}
     if correct is not None:
         result["accuracy"] = correct.item() / len(ids)
+    if task == BINARY:
+        result[task.metric] = binary_rocauc(torch.cat(targets).cpu().numpy(),
+                                           torch.cat(scores).cpu().numpy(), smoke_subset=smoke_subset)
     if weights:
         means = {key: value.item() / len(ids) for key, value in auxiliary.items()}
         result["aux_losses"] = means
@@ -194,8 +212,9 @@ def smoke(data, spec, method, seed, device, *, assignments=None):
         model = build_model(data.info, spec, method, seed, assignments=tables).to(device)
         before = state_digest(model, shared=True)
         _seed(2_000_000_000 + seed * 1_000_003 + 1)
-        metrics = _epoch(model, data.store, order, n, device, _optimizer(model, train), task=task)
-        val = _epoch(model, data.store, validation, n, device, task=task)
+        metrics = _epoch(model, data.store, order, n, device, _optimizer(model, train),
+                         task=task, smoke_subset=True)
+        val = _epoch(model, data.store, validation, n, device, task=task, smoke_subset=True)
         result = dict(initial_shared=before, updated=state_digest(model), train=metrics, val=val)
         if method == "spread":
             checked = torch.cat((order, validation))
@@ -239,6 +258,8 @@ def _spread_cache(folder, store, spec, seed, revision, *, ids=None):
     if "budget" in spec:
         import scipy
         inputs.update(scipy=scipy.__version__, numpy=np.__version__)
+        if "graphs_per_part" in spec["budget"]:
+            inputs["graphs_per_part"] = spec["budget"]["graphs_per_part"]
     if path.exists():
         saved = torch.load(path, map_location="cpu", weights_only=True)
         tables = saved["tables"]
@@ -278,6 +299,8 @@ def fit(data, spec, method, seed, device, root: Path, revision, *, fold=None, ve
             raise ValueError("published fold, training seed or split mismatch")
     elif fold is not None:
         raise ValueError("unexpected fold for single-split protocol")
+    if spec["data"]["dataset"] == "molhiv" and (seed not in spec["seeds"] or not data.split_sha256):
+        raise ValueError("unexpected MolHIV seed or missing official split digest")
     folder = root / run_name(method, seed, fold)
     folder.mkdir(parents=True, exist_ok=True)
     with FileLock(str(folder / ".run.lock"), timeout=0):
@@ -301,6 +324,9 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
                    hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else platform.machine(),
                    deterministic=True, tf32=False, threads=torch.get_num_threads(),
                    cublas_workspace=os.getenv("CUBLAS_WORKSPACE_CONFIG") if device.type == "cuda" else None)
+    if task == BINARY:
+        import sklearn
+        runtime["sklearn"] = sklearn.__version__
     common = dict(spec=spec, revision=revision, runtime=runtime,
                   preprocessing_sha256=preprocessing_sha256(data))
     # Single-split runs keep the original environment schema. For CV, only the
@@ -407,6 +433,8 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     result[f"test_{metric}"] = test[metric]
     if fold is not None:
         result.update(fold=fold, split_sha256=data.split_sha256)
+    elif task == BINARY:
+        result["split_sha256"] = data.split_sha256
     phase("finalizing")
     _json(summary, result)
     return result

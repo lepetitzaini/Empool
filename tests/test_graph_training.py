@@ -688,3 +688,124 @@ def test_native_tu_paired_cuda(native_tu, tmp_path):
     folder = tu_preflight(data, plan, 0, tr.deterministic_device("cuda"), root=tmp_path)
     report = CLI["read"](folder / "smoke.json")
     assert all(check["largest"]["peak_allocated_bytes"] > 0 for check in report["methods"].values())
+
+
+@pytest.fixture
+def molhiv(data):
+    data.store.x[0] = data.store.x[0].repeat(1, 9)
+    data.store.y = (torch.arange(10) % 2).float().view(-1, 1)
+    data.info = DatasetInfo("molhiv", 1, [[4] * 9, 0], 1, "binary", "bce", "rocauc", True,
+                            options={"lifting": "graph"})
+    spec = CLI["read"](CLI["MOLHIV_SPEC"])
+    plan = CLI["plan_for"](spec, "fixture")
+    spec["budget"].update(workers=1, graphs_per_part=3)
+    spec["training"].update(epochs=3, batch_size=4)
+    return data, plan
+
+
+def test_molhiv_epoch_with_single_class_batches_and_tail(molhiv):
+    from empool_benchmarks.graph import GraphOutput
+
+    data, plan = molhiv
+    logits = torch.tensor([0., 1., 1., 3., 2.]).view(-1, 1)
+    y = torch.tensor([0., 0., 1., 1., 0.]).view(-1, 1)
+    data.store.y[:5] = y
+
+    class Fixed(torch.nn.Module):
+        pools = ()
+
+        def forward(self, batch):
+            return GraphOutput(logits[batch.ids], {}, [], [(len(batch), 0)])
+
+    task = tr._task(data, plan["spec"])
+    for n in (1, 2, 4, 5):
+        result = tr._epoch(Fixed(), data.store, torch.arange(5), n, "cpu", task=task)
+        assert result["rocauc"] == pytest.approx(.75)
+        assert result["bce"] == pytest.approx(torch.nn.functional.binary_cross_entropy_with_logits(logits, y).item())
+    data.store.y[1] = float("nan")
+    with pytest.raises(ValueError, match="binary target"):
+        tr._task(data, plan["spec"])
+
+
+def test_molhiv_ogb_parity():
+    evaluator = pytest.importorskip("ogb.graphproppred").Evaluator(name="ogbg-molhiv")
+    y = np.array([0, 0, 1, 1, 0])[:, None]
+    scores = np.array([100., 101., 101., 103., 102.])[:, None]
+    expected = evaluator.eval(dict(y_true=y, y_pred=scores))["rocauc"]
+    assert tr.binary_rocauc(y, scores) == pytest.approx(expected)
+
+
+def test_molhiv_preflight_and_cache(molhiv, tmp_path, monkeypatch):
+    from empool_benchmarks.graph.preflight import molhiv_preflight, validate_molhiv_inputs
+
+    data, plan = molhiv
+    spec = plan["spec"]
+    original = data.store.batch
+
+    def checked(ids):
+        assert set(ids.tolist()).isdisjoint(data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(data.store, "batch", checked)
+    folder = molhiv_preflight(data, plan, 3, tr.deterministic_device("cpu"), root=tmp_path, pilot_epochs=1)
+    report = CLI["read"](folder / "smoke.json")
+    assert report["seed"] == 3 and report["fold"] is None
+    assert tuple(report["methods"]) == CLI["TU_METHODS"]
+    initial, orders = set(), set()
+    for method, checks in report["methods"].items():
+        for check in checks.values():
+            initial.add(check["initial_shared"])
+            assert "bce" in check["train"] and "rocauc" in check["val"]
+        case = folder / "pilot" / f"{method}-s3"
+        assert not (case / "summary.json").exists()
+        orders.add(CLI["read"](case / "metrics.jsonl")["order_sha256"])
+    assert len(initial) == len(orders) == 1
+    spread = folder / "pilot/spread-s3"
+    assert len(list((spread / "parts").glob("group-*.json"))) == 3
+    ids = torch.cat([data.splits["train"], data.splits["val"]])
+    expected = tr.prepare_spread(data.store, 3, 2, ids=ids, **spec["spread"])
+    (spread / "spread.pt").unlink()
+    (spread / "parts/group-3.json").unlink()
+    actual, _ = tr._spread_cache(spread, data.store, spec, 3, "fixture", ids=ids)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+    data.info.options["lifting"] = "ring"
+    with pytest.raises(ValueError, match="graph-only"):
+        validate_molhiv_inputs(data, spec)
+
+
+def test_molhiv_selection_resume_and_test_once(molhiv, tmp_path, monkeypatch):
+    data, plan = molhiv
+    device = tr.deterministic_device("cpu")
+    original = tr._epoch
+    scores = iter([.7, .8, .8])
+    tests = []
+
+    def record(model, store, ids, *args, **kwargs):
+        result = original(model, store, ids, *args, **kwargs)
+        if ids is data.splits["val"]:
+            result["rocauc"] = next(scores)
+        if ids is data.splits["test"]:
+            tests.append(tr.state_digest(model))
+        return result
+
+    monkeypatch.setattr(tr, "_epoch", record)
+    args = (data, plan["spec"], "identity", 1, device, tmp_path, "fixture")
+    assert tr.fit(*args, pause_after=1, verify=False) is None
+    assert not tests
+    result = tr.fit(*args, verify=False)
+    assert result["best_epoch"] == 2 and result["best_val_rocauc"] == .8
+    assert result["split_sha256"] == data.split_sha256
+    assert 0 <= result["test_rocauc"] <= 1
+    assert tr.fit(*args, verify=False) == result
+    assert tests == [result["best_sha256"]]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_molhiv_paired_cuda(molhiv, tmp_path):
+    from empool_benchmarks.graph.preflight import molhiv_preflight
+
+    data, plan = molhiv
+    folder = molhiv_preflight(data, plan, 0, tr.deterministic_device("cuda"), root=tmp_path)
+    report = CLI["read"](folder / "smoke.json")
+    assert all(check["largest"]["peak_allocated_bytes"] > 0 for check in report["methods"].values())

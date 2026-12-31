@@ -1,4 +1,4 @@
-"""TU graph checks. Production runs always start from a fresh plan."""
+"""Paired graph checks. Production runs always start from a fresh plan."""
 from dataclasses import replace
 from pathlib import Path
 from tempfile import mkdtemp
@@ -33,6 +33,25 @@ def validate_tu_inputs(data, spec, fold):
             or x is None or x.ndim != 2 or x.size(1) < 2 or not x.is_floating_point()
             or info.in_channels != [x.size(1), 0] or edges is not None):
         raise ValueError("expected native TU vertex features only")
+    _check_capacity(data, spec)
+
+
+def validate_molhiv_inputs(data, spec):
+    info = data.info
+    if (spec["protocol"] != "molhiv-graph-v1" or info.name != "molhiv" or info.dim != 1
+            or info.options.get("lifting") != "graph" or not data.split_sha256
+            or info.task != "binary" or info.out_channels != 1 or info.metric != "rocauc"):
+        raise ValueError("expected graph-only MolHIV with an official split")
+    x, edges = data.store.x
+    atom, bond = info.in_channels
+    if (not isinstance(atom, list) or len(atom) != 9 or x is None or x.ndim != 2
+            or x.size(1) != len(atom) or x.is_floating_point() or edges is not None or bond != 0):
+        raise ValueError("expected nine categorical atom fields and no bond features")
+    _check_capacity(data, spec)
+
+
+def _check_capacity(data, spec):
+    name = data.info.name
     limits = [cfg["max_nodes"] for cfg in spec["dense_methods"].values()]
     limits.extend((spec["sparse_methods"]["asap"]["max_nodes"], spec["spread"]["max_nodes"]))
     sizes = data.store.num_cells[:, 0]
@@ -46,27 +65,40 @@ def reddit_preflight(data, plan, fold, device, *, pilot_epochs=0, root=Path("run
 
 def tu_preflight(data, plan, fold, device, *, root, pilot_epochs=0, methods=None):
     """Run the usual replay and a high-node-count replay, then an optional short pilot."""
+    validate_tu_inputs(data, plan["spec"], fold)
+    cases = [case for case in plan["cases"] if case["fold"] == fold]
+    return _paired_preflight(data, plan, cases, plan["spec"]["seeds"][fold], device, root,
+                             pilot_epochs, methods, fold=fold)
+
+
+def molhiv_preflight(data, plan, seed, device, *, root=Path("runs/molhiv-preflight"),
+                     pilot_epochs=0, methods=None):
+    validate_molhiv_inputs(data, plan["spec"])
+    cases = [case for case in plan["cases"] if case["seed"] == seed]
+    return _paired_preflight(data, plan, cases, seed, device, root, pilot_epochs, methods)
+
+
+def _paired_preflight(data, plan, cases, seed, device, root, pilot_epochs, methods, *, fold=None):
     spec = plan["spec"]
     train = spec["training"]
-    validate_tu_inputs(data, spec, fold)
     if not 0 <= pilot_epochs <= 10 or pilot_epochs >= train["epochs"]:
         raise ValueError("pilot must stop before final evaluation")
-    cases = [case for case in plan["cases"] if case["fold"] == fold]
     if methods is not None:
         cases = [c for c in cases if c["method"] in methods]
         if len(cases) != len(methods):
             raise ValueError("unknown or duplicate preflight method")
-    if not cases or any(case["seed"] != spec["seeds"][fold] for case in cases):
-        raise ValueError("missing or unpaired cases for fold")
+    if not cases or any(c["seed"] != seed or c.get("fold") != fold for c in cases):
+        raise ValueError("missing or unpaired cases")
     # Expose only training and validation IDs, including to any optional pilot.
     subset = replace(data, splits={k: data.splits[k] for k in ("train", "val")})
     large = largest_training_batch(subset, train["batch_size"])
     stress = replace(subset, splits={**subset.splits, "train": large})
     sizes = data.store.num_cells[large, 0].tolist()
     root.mkdir(parents=True, exist_ok=True)
-    folder = Path(mkdtemp(prefix=f"fold-{fold}-", dir=root))
+    prefix = f"fold-{fold}-" if fold is not None else f"seed-{seed}-"
+    folder = Path(mkdtemp(prefix=prefix, dir=root))
     print(f"Preflight directory {folder}, largest training batch {sizes}", flush=True)
-    report = dict(revision=plan["revision"], spec=spec, fold=fold, seed=spec["seeds"][fold],
+    report = dict(revision=plan["revision"], spec=spec, fold=fold, seed=seed,
                   split_sha256=data.split_sha256, device=str(device), torch=str(torch.__version__),
                   hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                   largest_train_ids=large.tolist(), largest_train_vertices=sizes, methods={})
@@ -104,7 +136,8 @@ def tu_preflight(data, plan, fold, device, *, root, pilot_epochs=0, methods=None
             checks[label] = dict(**check, replay_seconds=perf_counter() - start,
                                  peak_allocated_bytes=peak)
             memory = "" if peak is None else f" peak={peak / 2**20:.1f} MiB"
-            print(f"{method} {label} PASS train_ce={check['train']['ce']:.5g}{memory}", flush=True)
+            loss = train["loss"]
+            print(f"{method} {label} PASS train_{loss}={check['train'][loss]:.5g}{memory}", flush=True)
     if len(shared) != 1:
         raise RuntimeError("shared initial weights differ across methods or batches")
     tr._json(folder / "smoke.json", report)
@@ -123,11 +156,16 @@ def spread_preflight(data, plan, case, device, *, profile=False, root=Path("runs
     from .spread_jobs import prepare_parts
 
     spec, seed = plan["spec"], case["seed"]
-    validate_tu_inputs(data, spec, case["fold"])
-    if case["method"] != "spread" or seed != spec["seeds"][case["fold"]]:
+    if case["method"] != "spread" or case not in plan["cases"]:
         raise ValueError("expected a paired SpreadEdgePool case")
+    if "fold" in case:
+        validate_tu_inputs(data, spec, case["fold"])
+        prefix = f"fold-{case['fold']}-"
+    else:
+        validate_molhiv_inputs(data, spec)
+        prefix = f"seed-{seed}-"
     root.mkdir(parents=True, exist_ok=True)
-    folder = Path(mkdtemp(prefix=f"fold-{case['fold']}-", dir=root))
+    folder = Path(mkdtemp(prefix=prefix, dir=root))
     print(f"Preflight directory {folder}", flush=True)
     sizes = data.store.num_cells[:, 0]
 

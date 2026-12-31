@@ -25,8 +25,8 @@ echo "commit=$EMPOOL_GRAPH_SNAPSHOT host=$(hostname) task=$SLURM_ARRAY_TASK_ID"
 runner=(.venv/bin/python "$tmp/scripts/graph_benchmark.py")
 suite=${3:---reddit}
 case "$suite" in
-    --reddit|--reddit-spread|--reddit-asap|--reddit-dense|--proteins|--nci1) ;;
-    *) echo "Unknown TU suite $suite" >&2; exit 2 ;;
+    --reddit|--reddit-spread|--reddit-asap|--reddit-dense|--proteins|--nci1|--molhiv) ;;
+    *) echo "Unknown graph suite $suite" >&2; exit 2 ;;
 esac
 if [[ $suite != --reddit ]]; then
     # Slurm delivers the advance warning only to this shell. The Python
