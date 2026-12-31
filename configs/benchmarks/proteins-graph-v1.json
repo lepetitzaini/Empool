@@ -1,0 +1,54 @@
+{
+  "protocol": "proteins-graph-v1",
+  "data": {
+    "dataset": "proteins",
+    "lifting": "graph",
+    "features": "native",
+    "split_protocol": "published",
+    "num_folds": 10
+  },
+  "backbone": {
+    "channels": 64,
+    "encoder_layers": 2,
+    "block_layers": 1,
+    "jk": "cat",
+    "readout": "sum",
+    "head_layers": 2,
+    "dropout": 0.0
+  },
+  "stages": 2,
+  "sparse_methods": {
+    "identity": {},
+    "topk": {"ratio": 0.5},
+    "sag": {"ratio": 0.5},
+    "edge": {"dropout": 0.0, "add_to_edge_score": 0.5},
+    "asap": {"ratio": 0.5, "max_nodes": 1024, "packed": true}
+  },
+  "dense_methods": {
+    "diffpool": {
+      "max_nodes": 1024, "ratio": 0.5, "packed": true,
+      "weights": {"link": 1.0, "entropy": 1.0}
+    },
+    "mincut": {
+      "max_nodes": 1024, "ratio": 0.5, "packed": true,
+      "weights": {"cut": 1.0, "orthogonality": 1.0}
+    }
+  },
+  "spread": {"max_nodes": 1024, "ratio": 0.5, "backend": "auto", "block_rows": 128},
+  "budget": {"seconds": 86400, "workers": 4},
+  "training": {
+    "batch_size": 32,
+    "epochs": 200,
+    "loss": "ce",
+    "optimizer": "adam",
+    "lr": 0.001,
+    "weight_decay": 0.0,
+    "scheduler": "plateau",
+    "factor": 0.5,
+    "patience": 15,
+    "min_lr": 1e-5,
+    "eval_every": 1
+  },
+  "selection": "max_val_accuracy",
+  "seeds": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+}

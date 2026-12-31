@@ -1,4 +1,4 @@
-"""REDDIT-BINARY graph checks. Production runs always start from a fresh plan."""
+"""TU graph checks. Production runs always start from a fresh plan."""
 from dataclasses import replace
 from pathlib import Path
 from tempfile import mkdtemp
@@ -16,17 +16,46 @@ def largest_training_batch(data, batch_size):
     return ids[order[:batch_size]]
 
 
+def validate_tu_inputs(data, spec, fold):
+    """Check the feature mode and the capacity bounds before starting any baseline."""
+    name = spec["data"]["dataset"]
+    info = data.info
+    if (info.name != name or info.dim != 1 or info.out_channels != 2
+            or info.options.get("fold") != fold or info.options.get("split_protocol") != "published"
+            or info.options.get("features") != spec["data"]["features"] or not data.split_sha256):
+        raise ValueError("unexpected TU dataset, features or fold")
+    if name == "reddit-binary":
+        if spec["protocol"] != "reddit-graph-v1" or info.in_channels != [1, 0]:
+            raise ValueError("expected constant-feature REDDIT-BINARY")
+        return
+    x, edges = data.store.x
+    if (name not in ("proteins", "nci1") or info.options["features"] != "native"
+            or x is None or x.ndim != 2 or x.size(1) < 2 or not x.is_floating_point()
+            or info.in_channels != [x.size(1), 0] or edges is not None):
+        raise ValueError("expected native TU vertex features only")
+    limits = [cfg["max_nodes"] for cfg in spec["dense_methods"].values()]
+    limits.extend((spec["sparse_methods"]["asap"]["max_nodes"], spec["spread"]["max_nodes"]))
+    sizes = data.store.num_cells[:, 0]
+    if int(sizes.min()) < 1 or int(sizes.max()) > min(limits):
+        raise ValueError(f"{name} graph outside configured range 1..{min(limits)}")
+
+
 def reddit_preflight(data, plan, fold, device, *, pilot_epochs=0, root=Path("runs/reddit-preflight")):
+    return tu_preflight(data, plan, fold, device, pilot_epochs=pilot_epochs, root=root)
+
+
+def tu_preflight(data, plan, fold, device, *, root, pilot_epochs=0, methods=None):
     """Run the usual replay and a high-node-count replay, then an optional short pilot."""
     spec = plan["spec"]
     train = spec["training"]
-    if (spec["protocol"] != "reddit-graph-v1" or data.info.name != "reddit-binary"
-            or data.info.options.get("fold") != fold or data.info.in_channels != [1, 0]
-            or data.info.options.get("features") != "constant" or data.info.out_channels != 2):
-        raise ValueError("unexpected REDDIT-BINARY dataset, features or fold")
+    validate_tu_inputs(data, spec, fold)
     if not 0 <= pilot_epochs <= 10 or pilot_epochs >= train["epochs"]:
         raise ValueError("pilot must stop before final evaluation")
     cases = [case for case in plan["cases"] if case["fold"] == fold]
+    if methods is not None:
+        cases = [c for c in cases if c["method"] in methods]
+        if len(cases) != len(methods):
+            raise ValueError("unknown or duplicate preflight method")
     if not cases or any(case["seed"] != spec["seeds"][fold] for case in cases):
         raise ValueError("missing or unpaired cases for fold")
     # Expose only training and validation IDs, including to any optional pilot.
@@ -49,12 +78,24 @@ def reddit_preflight(data, plan, fold, device, *, pilot_epochs=0, root=Path("run
     for case in cases:
         method = case["method"]
         checks = report["methods"][method] = {}
+        assignments = None
+        if method == "spread":
+            # Build exactly the union of the two replays, or the training and
+            # validation graphs a pilot will use. Keep it under this preflight.
+            n = train["batch_size"]
+            ids = torch.cat((subset.splits["train"], subset.splits["val"]))
+            if not pilot_epochs:
+                regular = tr.epoch_order(subset.splits["train"], case["seed"], 1)[:2 * n]
+                ids = torch.cat((regular, large, subset.splits["val"][:n]))
+            cache = folder / "pilot" / tr.run_name(**case) if pilot_epochs else folder / "spread"
+            assignments, _ = tr._spread_cache(cache, data.store, spec, case["seed"],
+                                              plan["revision"], ids=ids)
         for label, inputs in (("regular", subset), ("largest", stress)):
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
             start = perf_counter()
-            check = tr.smoke(inputs, spec, method, case["seed"], device)
+            check = tr.smoke(inputs, spec, method, case["seed"], device, assignments=assignments)
             shared.add(check["initial_shared"])
             peak = None
             if device.type == "cuda":
@@ -82,10 +123,9 @@ def spread_preflight(data, plan, case, device, *, profile=False, root=Path("runs
     from .spread_jobs import prepare_parts
 
     spec, seed = plan["spec"], case["seed"]
-    if (data.info.name != "reddit-binary" or data.info.in_channels != [1, 0]
-            or data.info.options.get("features") != "constant"
-            or data.info.options.get("fold") != case["fold"]):
-        raise ValueError("expected constant-feature REDDIT-BINARY for the planned fold")
+    validate_tu_inputs(data, spec, case["fold"])
+    if case["method"] != "spread" or seed != spec["seeds"][case["fold"]]:
+        raise ValueError("expected a paired SpreadEdgePool case")
     root.mkdir(parents=True, exist_ok=True)
     folder = Path(mkdtemp(prefix=f"fold-{case['fold']}-", dir=root))
     print(f"Preflight directory {folder}", flush=True)

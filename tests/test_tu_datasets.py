@@ -141,3 +141,24 @@ def test_no_silent_fallback_to_random_folds(prepare, tmp_path):
 def test_tu_rejects_unsupported_choices(kwargs):
     with pytest.raises(ValueError):
         DatasetSpec("reddit-binary", **kwargs)
+
+
+@pytest.mark.parametrize("name,width", [("proteins", 3), ("nci1", 2)])
+def test_benchmark_loads_native_archive_and_published_folds(name, width, prepare, tmp_path):
+    import runpy
+
+    pytest.importorskip("torch_geometric")
+    prepare(name)
+    cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/graph_benchmark.py"))
+    spec = cli["read"](cli["TU_SPECS"][name])
+    plan = cli["plan_for"](spec, "fixture")
+    splits = set()
+    for f, row in enumerate(_folds()):
+        case = plan["cases"][8 * f]
+        data = cli["load_case"](spec, case, tmp_path)
+        assert data.info.in_channels == [width, 0]
+        assert data.splits["test"].tolist() == row["test"]
+        assert data.splits["train"].tolist() == row["model_selection"][0]["train"]
+        assert data.splits["val"].tolist() == row["model_selection"][0]["validation"]
+        splits.add(data.split_sha256)
+    assert len(splits) == 10

@@ -23,6 +23,9 @@ ASAP_SPEC = SPEC.with_name("zinc-graph-asap-v1.json")
 SPREAD_SPEC = SPEC.with_name("zinc-graph-spread-v1.json")
 DENSE_METHODS = ("diffpool", "mincut")
 METHODS = ("identity", "topk", "sag", "edge")
+# The order is part of the Slurm array contract. Each fold occupies eight consecutive indices.
+TU_METHODS = METHODS + DENSE_METHODS + ("asap", "spread")
+TU_SPECS = {name: SPEC.with_name(f"{name}-graph-v1.json") for name in ("proteins", "nci1")}
 
 
 def read(path):
@@ -30,6 +33,12 @@ def read(path):
 
 
 def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
+    dataset = spec["data"]["dataset"]
+    if dataset in TU_SPECS or spec["protocol"] in {p.stem for p in TU_SPECS.values()}:
+        if (dataset not in TU_SPECS or spec != read(TU_SPECS[dataset])
+                or any(x is not None for x in (dense, asap, spread))):
+            raise ValueError("expected the frozen PROTEINS or NCI1 protocol without extensions")
+        return dict(revision=revision, spec=spec, cases=published_cases(spec, TU_METHODS))
     if spec["protocol"] == "reddit-graph-v1" and spec != read(REDDIT_SPEC):
         raise ValueError("changed REDDIT-BINARY v1 protocol requires a new protocol name")
     if spec["protocol"] == "reddit-graph-v1" and asap is not None:
@@ -117,8 +126,11 @@ def collect(root, plan):
                               for k in ("preprocessing", "training", "evaluation")})
                 detail = ""
                 if "spread" in plan["spec"]:
-                    row["graphs"] = read(progress)["completed"] if progress.exists() else 0
-                    detail = f"graphs={row['graphs']} "
+                    # Keep the CSV schema uniform across a mixed array.
+                    row["graphs"] = None
+                    if case["method"] == "spread":
+                        row["graphs"] = read(progress)["completed"] if progress.exists() else 0
+                        detail = f"graphs={row['graphs']} "
                 if record["status"] != "done":
                     row.update(status=record["status"], error=record.get("reason", ""))
                     rows.append(row)
@@ -179,6 +191,10 @@ def load_case(spec, case, root):
         if (not data.split_sha256 or min(counts) < 1 or sum(counts) != SOURCES[name].graphs
                 or data.info.options.get("fold") != case["fold"] or data.info.out_channels != 2):
             raise ValueError("unexpected TU graph cache or splits")
+        if name in TU_SPECS:
+            from empool_benchmarks.graph.preflight import validate_tu_inputs
+
+            validate_tu_inputs(data, spec, case["fold"])
     return data
 
 
@@ -197,12 +213,17 @@ def main():
                            help="weighted ASAP on ten published REDDIT-BINARY folds")
         suite.add_argument("--reddit-spread", dest="suite", action="store_const", const="reddit-spread",
                            help="exact REDDIT-BINARY SpreadEdgePool on ten published folds")
+        for dataset, path in TU_SPECS.items():
+            suite.add_argument("--" + dataset, dest="spec", action="store_const", const=path,
+                               help=f"all eight baselines on ten published {dataset.upper()} folds")
         suite.add_argument("--spec", type=Path, help="graph protocol JSON (defaults to ZINC)")
         suite.add_argument("--reddit", dest="spec", action="store_const", const=REDDIT_SPEC,
                            help="use the REDDIT-BINARY v1 sparse benchmark")
         if name == "smoke":
             cmd.add_argument("--pilot-epochs", type=int, default=0, metavar="N",
-                              help="after REDDIT smoke, train N epochs per method on this fold (1..10)")
+                              help="after TU smoke, train N epochs per method on this fold (1..10)")
+            cmd.add_argument("--methods", nargs="+", choices=TU_METHODS,
+                             help="restrict PROTEINS or NCI1 smoke and pilot only")
         if name in ("smoke", "profile"):
             cmd.add_argument("--fold", type=int, help="published fold (default 0)")
         if name not in ("smoke", "profile"):
@@ -215,10 +236,6 @@ def main():
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
     reddit_spread = args.suite == "reddit-spread"
-    if args.action == "reconcile" and args.suite not in ("reddit-dense", "reddit-asap", "reddit-spread"):
-        parser.error("reconcile requires --reddit-dense, --reddit-asap or --reddit-spread")
-    if args.action == "profile" and not reddit_spread:
-        parser.error("profile requires --reddit-spread")
     if args.action == "profile":
         args.device = "cpu"
     if reddit_spread and getattr(args, "pilot_epochs", 0):
@@ -230,7 +247,10 @@ def main():
     if args.action not in ("smoke", "profile") and args.root is None:
         args.root = Path("runs") / config.stem
     if args.action == "status":
-        collect(args.root, read(args.root / "plan.json"))
+        saved = read(args.root / "plan.json")
+        if args.spec in TU_SPECS.values() and saved["spec"] != read(args.spec):
+            parser.error("status root belongs to a different protocol")
+        collect(args.root, saved)
         return
     revision = os.environ.get("EMPOOL_GRAPH_SNAPSHOT") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -246,9 +266,20 @@ def main():
         extension = {args.suite: read(config)} if args.suite else {}
         plan = plan_for(read(args.spec or SPEC), revision, **extension)
     spec = plan["spec"]
-    if args.action == "smoke" and args.pilot_epochs:
-        if spec["protocol"] != "reddit-graph-v1" or not 1 <= args.pilot_epochs <= 10:
-            parser.error("--pilot-epochs requires REDDIT-BINARY v1 and a value in 1..10")
+    native_tu = spec["data"]["dataset"] in TU_SPECS
+    if args.action == "reconcile" and "budget" not in spec:
+        parser.error("reconcile requires a budgeted graph suite")
+    if args.action == "profile" and not (reddit_spread or native_tu):
+        parser.error("profile requires --reddit-spread, --proteins or --nci1")
+    if args.action in ("smoke", "profile") and args.fold is not None:
+        if not any(c.get("fold") == args.fold for c in plan["cases"]):
+            parser.error("fold outside plan")
+    if args.action == "smoke":
+        if args.methods and (not native_tu or len(set(args.methods)) != len(args.methods)):
+            parser.error("--methods requires unique methods and --proteins or --nci1")
+        if args.pilot_epochs and (not (native_tu or spec["protocol"] == "reddit-graph-v1")
+                                  or not 1 <= args.pilot_epochs <= 10):
+            parser.error("--pilot-epochs requires a TU benchmark and a value in 1..10")
     if args.action == "plan":
         from filelock import FileLock
 
@@ -280,7 +311,7 @@ def main():
                 reconcile(folder)
                 return
             if args.device != "cuda":
-                parser.error("budgeted REDDIT production requires CUDA")
+                parser.error("budgeted graph production requires CUDA")
             if os.environ.get("EMPOOL_BUDGET_PARENT") != str(os.getppid()):
                 command = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
                 status = supervise(folder, spec["budget"]["seconds"], command)
@@ -321,24 +352,25 @@ def execute(args, plan, reddit_spread):
     if args.action == "run":
         case = plan["cases"][args.index]
     else:
-        case = plan["cases"][0]
-        if args.fold is not None:
-            case = next((c for c in plan["cases"] if c.get("fold") == args.fold), None)
-            if case is None:
-                parser.error("fold outside plan")
+        case = next(c for c in plan["cases"]
+                    if (args.fold is None or c.get("fold") == args.fold)
+                    and (args.action != "profile" or c["method"] == "spread"))
     data = load_case(spec, case, args.data_root)
     if args.action in ("smoke", "profile"):
-        if reddit_spread:
+        dataset = spec["data"]["dataset"]
+        if reddit_spread or args.action == "profile":
             from empool_benchmarks.graph.preflight import spread_preflight
 
-            spread_preflight(data, plan, case, device, profile=args.action == "profile")
+            prefix = "reddit" if reddit_spread else dataset
+            spread_preflight(data, plan, case, device, profile=args.action == "profile",
+                             root=Path("runs") / f"{prefix}-spread-preflight")
             return
-        if spec["protocol"] == "reddit-graph-v1":
-            from empool_benchmarks.graph.preflight import reddit_preflight
+        if spec["protocol"] == "reddit-graph-v1" or dataset in TU_SPECS:
+            from empool_benchmarks.graph.preflight import tu_preflight
 
-            root = (args.suite or "reddit") + "-preflight"
-            reddit_preflight(data, plan, case["fold"], device, pilot_epochs=args.pilot_epochs,
-                             root=Path("runs") / root)
+            prefix = dataset if dataset in TU_SPECS else (args.suite or "reddit")
+            tu_preflight(data, plan, case["fold"], device, pilot_epochs=args.pilot_epochs,
+                         methods=args.methods, root=Path("runs") / f"{prefix}-preflight")
             return
         seed = case["seed"]
         shared = set()

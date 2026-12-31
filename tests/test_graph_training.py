@@ -605,3 +605,86 @@ def test_reddit_dense_deterministic_cuda(tu_data, method):
     replay = tr.smoke(tu_data, spec, method, 0, tr.deterministic_device("cuda"))
     identity = tr.build_model(tu_data.info, spec, "identity", 0)
     assert replay["initial_shared"] == tr.state_digest(identity, shared=True)
+
+
+@pytest.fixture(params=["proteins", "nci1"])
+def native_tu(request, tu_data):
+    name = request.param
+    # Exercise multichannel floats through the shared embedding, including
+    # a continuous first column on PROTEINS. Use tiny offline graphs.
+    x = tu_data.store.x[0]
+    labels = torch.arange(len(x)) % 3
+    x = torch.nn.functional.one_hot(labels, 3).float()
+    if name == "proteins":
+        x = torch.cat((torch.linspace(0, 1, len(x))[:, None], x), dim=1)
+    tu_data.store.x[0] = x
+    tu_data.info.name = name
+    tu_data.info.in_channels = [x.size(1), 0]
+    tu_data.info.options["features"] = "native"
+    spec = CLI["read"](CLI["TU_SPECS"][name])
+    return tu_data, CLI["plan_for"](spec, "fixture")
+
+
+def test_native_tu_preflight_and_pilot(native_tu, tmp_path, monkeypatch):
+    from empool_benchmarks.graph.preflight import tu_preflight
+
+    data, plan = native_tu
+    plan["spec"]["budget"]["workers"] = 1
+    original = data.store.batch
+
+    def checked(ids):
+        assert set(ids.tolist()).isdisjoint(data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(data.store, "batch", checked)
+    folder = tu_preflight(data, plan, 0, tr.deterministic_device("cpu"), root=tmp_path, pilot_epochs=1)
+    report = CLI["read"](folder / "smoke.json")
+    assert tuple(report["methods"]) == CLI["TU_METHODS"]
+    digest = report["methods"]["identity"]["regular"]["initial_shared"]
+    orders = set()
+    for method, checks in report["methods"].items():
+        for label in ("regular", "largest"):
+            assert checks[label]["initial_shared"] == digest
+        case = folder / "pilot" / f"{method}-f0-s0"
+        assert not (case / "summary.json").exists()
+        assert CLI["read"](case / "config.json")["initial_shared"] == digest
+        orders.add(CLI["read"](case / "metrics.jsonl")["order_sha256"])
+    assert len(orders) == 1
+    spread = folder / "pilot/spread-f0-s0"
+    parts = {int(p.stem) for p in (spread / "parts").glob("*.json")}
+    assert parts == set(torch.cat([data.splits[k] for k in ("train", "val")]).tolist())
+    with pytest.raises(ValueError, match="cache mismatch"):
+        tr._spread_cache(spread, data.store, plan["spec"], 0, "fixture")
+
+
+def test_native_tu_subset_and_validation(native_tu, tmp_path):
+    from empool_benchmarks.graph.preflight import tu_preflight, validate_tu_inputs
+
+    data, plan = native_tu
+    spec = plan["spec"]
+    folder = tu_preflight(data, plan, 0, tr.deterministic_device("cpu"),
+                          root=tmp_path, methods=["diffpool", "sag"])
+    report = CLI["read"](folder / "smoke.json")
+    assert set(report["methods"]) == {"diffpool", "sag"}
+    assert report["identity_initial_shared"] == report["methods"]["sag"]["regular"]["initial_shared"]
+    with pytest.raises(ValueError, match="fold"):
+        validate_tu_inputs(data, spec, 1)
+    data.info.options["features"] = "constant"
+    with pytest.raises(ValueError, match="features"):
+        validate_tu_inputs(data, spec, 0)
+    data.info.options["features"] = "native"
+    data.store.num_cells[0, 0] = spec["spread"]["max_nodes"] + 1
+    with pytest.raises(ValueError, match="configured range"):
+        validate_tu_inputs(data, spec, 0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_tu_paired_cuda(native_tu, tmp_path):
+    from empool_benchmarks.graph.preflight import tu_preflight
+
+    data, plan = native_tu
+    plan["spec"]["budget"]["workers"] = 1
+    folder = tu_preflight(data, plan, 0, tr.deterministic_device("cuda"), root=tmp_path)
+    report = CLI["read"](folder / "smoke.json")
+    assert all(check["largest"]["peak_allocated_bytes"] > 0 for check in report["methods"].values())

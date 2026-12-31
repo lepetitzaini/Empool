@@ -15,7 +15,7 @@ cd "${SLURM_SUBMIT_DIR:?}"
 unset LD_LIBRARY_PATH LD_PRELOAD PYTHONPATH
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONHASHSEED=0 PYTHONUNBUFFERED=1 CUBLAS_WORKSPACE_CONFIG=:4096:8 NVIDIA_TF32_OVERRIDE=0
-root=${1:?use submit_reddit_graph.sh}
+root=${1:?use submit_tu_graph.sh}
 export EMPOOL_GRAPH_SNAPSHOT=${2:?missing revision}
 tmp=$(mktemp -d "${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/empool-reddit.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -24,7 +24,11 @@ git archive "$EMPOOL_GRAPH_SNAPSHOT" src scripts/graph_benchmark.py configs/benc
 echo "commit=$EMPOOL_GRAPH_SNAPSHOT host=$(hostname) task=$SLURM_ARRAY_TASK_ID"
 runner=(.venv/bin/python "$tmp/scripts/graph_benchmark.py")
 suite=${3:---reddit}
-if [[ $suite == --reddit-spread || $suite == --reddit-asap || $suite == --reddit-dense ]]; then
+case "$suite" in
+    --reddit|--reddit-spread|--reddit-asap|--reddit-dense|--proteins|--nci1) ;;
+    *) echo "Unknown TU suite $suite" >&2; exit 2 ;;
+esac
+if [[ $suite != --reddit ]]; then
     # Slurm delivers the advance warning only to this shell. The Python
     # supervisor stops the process group and records this attempt's time.
     child=

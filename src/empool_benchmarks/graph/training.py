@@ -226,11 +226,16 @@ def _digest_tensors(tensors):
     return digest.hexdigest()
 
 
-def _spread_cache(folder, store, spec, seed, revision):
+def _spread_cache(folder, store, spec, seed, revision, *, ids=None):
     """Called under the per-run lock. Never reuse a hierarchy on changed topology."""
     path = folder / "spread.pt"
     inputs = dict(seed=seed, revision=revision, stages=spec["stages"], options=spec["spread"],
                   topology_sha256=_digest_tensors((store.num_cells, store.inc_ptr[1], store.mu_index[1])))
+    selected = None
+    if ids is not None:
+        ids = ids.cpu().long().unique(sorted=True)
+        inputs["subset_sha256"] = _digest_tensors((ids,))
+        selected = ids.tolist()
     if "budget" in spec:
         import scipy
         inputs.update(scipy=scipy.__version__, numpy=np.__version__)
@@ -240,13 +245,14 @@ def _spread_cache(folder, store, spec, seed, revision):
         if saved["inputs"] != inputs or saved["sha256"] != _digest_tensors(tables):
             raise ValueError("SpreadEdgePool cache mismatch")
     else:
-        print(f"Precomputing SpreadEdgePool for {len(store)} graphs, seed {seed}", flush=True)
+        count = len(store) if selected is None else len(selected)
+        print(f"Precomputing SpreadEdgePool for {count} graphs, seed {seed}", flush=True)
         start = time.perf_counter()
         if "budget" in spec:
             from .spread_jobs import prepare_parts
-            tables = prepare_parts(folder, store, inputs, spec["budget"]["workers"])
+            tables = prepare_parts(folder, store, inputs, spec["budget"]["workers"], ids=selected)
         else:
-            tables = prepare_spread(store, seed, spec["stages"], **spec["spread"])
+            tables = prepare_spread(store, seed, spec["stages"], **spec["spread"], ids=ids)
         saved = dict(inputs=inputs, tables=tables, seconds=time.perf_counter() - start,
                      sha256=_digest_tensors(tables))
         _save(path, saved)
@@ -317,7 +323,10 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     assignments = None
     if method == "spread":
         phase("preprocessing")
-        assignments, digest = _spread_cache(folder, data.store, spec, seed, revision)
+        ids = None
+        if "test" not in data.splits:
+            ids = torch.cat((data.splits["train"], data.splits["val"]))
+        assignments, digest = _spread_cache(folder, data.store, spec, seed, revision, ids=ids)
         common = dict(common, spread_sha256=digest)
         phase("setup")
     model = build_model(data.info, spec, method, seed, assignments=assignments).to(device)
