@@ -15,12 +15,14 @@ import torch
 import torch_geometric
 from filelock import FileLock
 
+from Lefschetz import one_sample_loss
 from Lefschetz.data.audit import preprocessing_sha256
 from Lefschetz.data.cache import atomic_path
 from ..graph_metrics import binary_rocauc, peptides_ap
 from ..graph_protocol import BINARY, CLASSIFICATION, MAE, MULTILABEL, objective_for, run_name
 from .backbone import GCNBackbone
 from .dense import make_dense_pools
+from .empool import GraphEmpool
 from .sparse import make_sparse_pools
 from .spread import SpreadEdgePool, prepare_spread
 
@@ -55,7 +57,13 @@ def build_model(info, spec, method, seed, *, assignments=None):
     # common stream AFTER constructing them so every shared tensor is paired.
     opts = spec["backbone"]
     _seed(1_000_000_000 + seed)
-    if method == "spread":
+    if method == "empool":
+        settings = spec["empool"]
+        if (settings["estimator"], settings["feature_pooling"], settings["loop_weight"],
+                settings["eval_copies"]) != ("rb", "sum", 2, 1):
+            raise ValueError("unsupported graph Empool configuration")
+        pools = [GraphEmpool(opts["channels"], **settings["scorer"]) for _ in range(spec["stages"])]
+    elif method == "spread":
         if assignments is None or len(assignments) != spec["stages"]:
             raise ValueError("SpreadEdgePool needs one assignment table per stage")
         pools = [SpreadEdgePool(table) for table in assignments]
@@ -132,6 +140,7 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE, s
     scores, targets = [], []
     weights = getattr(model, "aux_weights", {})
     auxiliary = {key: torch.zeros_like(total) for key in weights}
+    empool = bool(len(model.pools)) and all(isinstance(p, GraphEmpool) for p in model.pools)
     counts = [[0, 0] for _ in range(1 + len(model.pools))]
     with torch.set_grad_enabled(optimizer is not None):
         for indices in ids.split(batch_size):
@@ -139,7 +148,9 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE, s
             if optimizer is not None:
                 optimizer.zero_grad(set_to_none=True)
             out = model(batch)
-            if out.aux_losses.keys() != weights.keys() or any(s is not None for s in out.samples):
+            if (out.aux_losses.keys() != weights.keys()
+                    or any((sample is not None) != empool for sample in out.samples)
+                    or (empool and len(out.samples) != len(model.pools))):
                 raise ValueError("unexpected auxiliary or stochastic objective")
             prediction = out.prediction
             if task == CLASSIFICATION:
@@ -164,13 +175,21 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE, s
                 if prediction.shape != batch.y.shape:
                     raise ValueError("prediction/target shape mismatch")
                 errors = (prediction - batch.y).abs()
-            objective = errors.mean()
+            # One scalar per graph for all tasks, including [B,1] ZINC.
+            # one_sample_loss adds both stages' score corrections before reduction.
+            if empool and optimizer is not None:
+                objective = one_sample_loss(errors.reshape(len(indices)), out.samples)
+            else:
+                objective = errors.mean()
             for key, loss in out.aux_losses.items():
                 auxiliary[key] += loss.detach().double() * len(indices)
                 objective = objective + weights[key] * loss
             if optimizer is not None:
                 objective.backward()
                 optimizer.step()
+                if empool:
+                    for pool in model.pools:
+                        pool.scorer.project_readouts_()
             total += errors.detach().double().sum()
             for acc, (nodes, edges) in zip(counts, out.sizes):
                 acc[0] += nodes
@@ -416,6 +435,9 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
         tr = _epoch(model, data.store, order, n, device, opt, task=task)
         train_seconds = time.perf_counter() - start
         peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
+        if method == "empool":
+            # One stochastic pass. Separate its stream from training draw counts.
+            _seed(3_000_000_000 + seed * 1_000_003 + epoch)
         val = _epoch(model, data.store, data.splits["val"], n, device, task=task)
         if task.improved(val, best):  # strict comparison keeps the earliest tie
             best = {"epoch": epoch, val_key: val[metric],
@@ -438,6 +460,9 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     model.load_state_dict(best["model"])
     _save(folder / "best.pt", dict(config=config, **best))
     phase("evaluation")
+    if method == "empool":
+        # A resume may skip the last epoch entirely after an LR stop.
+        _seed(4_000_000_000 + seed)
     test = _epoch(model, data.store, data.splits["test"], n, device, task=task)
     result = dict(method=method, seed=seed, epochs=len(history), best_epoch=best["epoch"],
                   test=test, parameters=config["parameters"], best_sha256=state_digest(model))

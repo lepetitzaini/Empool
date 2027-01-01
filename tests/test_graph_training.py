@@ -17,7 +17,7 @@ from empool_benchmarks.graph import training as tr
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[1]
 CLI = runpy.run_path(str(ROOT / "scripts/graph_benchmark.py"))
-ALL_METHODS = CLI["METHODS"] + CLI["DENSE_METHODS"] + ("asap", "spread")
+ALL_METHODS = CLI["METHODS"] + CLI["DENSE_METHODS"] + ("asap", "spread", "empool")
 
 
 @pytest.fixture
@@ -37,6 +37,7 @@ def spec():
     value["dense_methods"] = CLI["read"](CLI["DENSE_SPEC"])
     value["sparse_methods"].update(CLI["read"](CLI["ASAP_SPEC"]))
     value.update(CLI["read"](CLI["SPREAD_SPEC"]))
+    value["empool"] = CLI["read"](CLI["EMPOOL_SPEC"])
     value["backbone"]["channels"] = 8
     value["training"].update(epochs=3, batch_size=4)
     return value
@@ -913,3 +914,129 @@ def test_peptides_paired_cuda(peptides, tmp_path):
     folder = peptides_preflight(data, plan, 0, tr.deterministic_device("cuda"), root=tmp_path)
     report = CLI["read"](folder / "smoke.json")
     assert all(check["largest"]["peak_allocated_bytes"] > 0 for check in report["methods"].values())
+
+
+@pytest.mark.parametrize("path", [CLI["SPEC"], CLI["REDDIT_SPEC"], *CLI["TU_SPECS"].values(),
+                                  *CLI["MOLECULAR_SPECS"].values()])
+def test_empool_pairing_and_local_scope(path):
+    reference = CLI["plan_for"](CLI["read"](path), "rev")
+    production = CLI["empool_plan"](path, "rev")
+    local = CLI["empool_plan"](path, "rev", local=True)
+    expected = [dict(c, method="empool") for c in reference["cases"] if c["method"] == "identity"]
+    assert production["cases"] == local["cases"] == expected
+    assert len(expected) == (4 if path == CLI["SPEC"] else 10)
+    for key, value in reference["spec"].items():
+        assert production["spec"][key] == value
+        if key != "budget":
+            assert local["spec"][key] == value
+    assert local["spec"]["local_cpu"] and "budget" not in local["spec"]
+    if path != CLI["SPEC"]:
+        assert production["spec"]["budget"]["seconds"] == 86400
+
+
+def test_empool_multigraph_quotient():
+    from types import SimpleNamespace
+    from Lefschetz import MorseMatching, MuLefschetzComplex, PairingGraph
+    from empool_benchmarks.graph.empool import _contract
+
+    def contract(cx, x, parents):
+        graph = PairingGraph.build(cx, 1)
+        m = MorseMatching(cx, {1: graph}, {1: torch.tensor(parents)})
+        result = _contract(x, SimpleNamespace(matching=m))
+        result.validate(2, 1)
+        n, e = cx.num_cells
+        r, f = result.state.num_cells
+        assert e - n == f - r
+        adj = torch.sparse_coo_tensor(result.edge_index, result.edge_weight, (r, r)).to_dense()
+        return result, adj
+
+    cx = MuLefschetzComplex.disjoint_union([
+        graph_complex(3, [(0, 1), (0, 1), (0, 2), (1, 2)]), graph_complex(1, [])
+    ])
+    x = torch.tensor([[1.], [2.], [4.], [8.]], requires_grad=True)
+    first, a = contract(cx, x, [-1, 0, -1, -1])
+    assert a.tolist() == [[2, 2, 0], [2, 0, 0], [0, 0, 0]]
+    assert first.x.tolist() == [[3], [4], [8]]
+    # The retained loop cannot be contracted at the next stage.
+    assert PairingGraph.build(first.state, 1).links.tolist() == [1, 2]
+    second, a = contract(first.state, first.x, [-1, 0, -1])
+    assert a.tolist() == [[4, 0], [0, 0]]
+    assert second.x.tolist() == [[7], [8]]
+    second.x.sum().backward()
+    assert torch.equal(x.grad, torch.ones_like(x))
+
+
+def test_empool_score_update_and_single_draw(data, spec, monkeypatch):
+    device = tr.deterministic_device("cpu")
+    model = tr.build_model(data.info, spec, "empool", 0)
+    seen = []
+    original = tr.one_sample_loss
+
+    def checked(loss, samples):
+        assert loss.ndim == 1 and len(samples) == 2
+        assert all(s.score_delta.shape == loss.shape for s in samples)
+        objective = original(loss, samples)
+        assert objective.item() == loss.mean().item()
+        seen.append(len(loss))
+        return objective
+
+    monkeypatch.setattr(tr, "one_sample_loss", checked)
+    opt = tr._optimizer(model, spec["training"])
+    tr._epoch(model, data.store, torch.arange(10), 3, device, opt)
+    assert seen == [3, 3, 3, 1]
+    for pool in model.pools:
+        for name, bound in pool.scorer.readout_bounds.items():
+            assert 0 < pool.scorer.get_parameter(name).norm() <= bound
+    model.eval()
+    out = model(data.store.batch(torch.arange(3)))
+    assert all(s.score_delta is None for s in out.samples)
+    assert not out.aux_losses
+
+
+@pytest.mark.parametrize("fixture", ["data", "tu_data", "molhiv", "peptides"])
+def test_empool_cpu_tasks(fixture, request):
+    item = request.getfixturevalue(fixture)
+    data = item[0] if isinstance(item, tuple) else item
+    _empool_replay(data)
+
+
+def test_empool_native_tu(native_tu):
+    _empool_replay(native_tu[0])
+
+
+def _empool_replay(data):
+    path = {"zinc": CLI["SPEC"], "reddit-binary": CLI["REDDIT_SPEC"],
+            **CLI["TU_SPECS"], **CLI["MOLECULAR_SPECS"]}[data.info.name]
+    plan = CLI["empool_plan"](path, "rev", local=True)
+    spec = plan["spec"]
+    device = tr.deterministic_device("cpu")
+    replay = tr.smoke(data, spec, "empool", 0, device)
+    identity = tr.build_model(data.info, spec, "identity", 0)
+    assert replay["initial_shared"] == tr.state_digest(identity, shared=True)
+
+
+def test_empool_local_cli(tmp_path, data, monkeypatch):
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("EMPOOL_GRAPH_SNAPSHOT", "fixture")
+    monkeypatch.setitem(CLI["main"].__globals__, "load_case", lambda *args: data)
+    original = data.store.batch
+
+    def checked(ids):
+        assert not set(ids.tolist()).intersection(data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(data.store, "batch", checked)
+    for action in ("plan", "status", "smoke"):
+        args = ["graph_benchmark.py", action, "--empool", "--local"]
+        if action == "smoke":
+            args.extend(["--pilot-epochs", "1"])
+        monkeypatch.setattr(sys, "argv", args)
+        CLI["main"]()
+    plan = CLI["read"](tmp_path / "runs/zinc-graph-empool-v1-cpu/plan.json")
+    assert plan == CLI["empool_plan"](CLI["SPEC"], "fixture", local=True)
+    assert not (tmp_path / "runs/zinc-graph-empool-v1").exists()
+    path, = (tmp_path / "runs/zinc-empool-preflight").glob("*/pilot/empool-s0/config.json")
+    assert CLI["read"](path)["runtime"]["device"] == "cpu"
+    assert not path.with_name("summary.json").exists()

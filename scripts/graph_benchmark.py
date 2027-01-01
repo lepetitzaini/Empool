@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from empool_benchmarks.graph_protocol import BINARY, MAE, MULTILABEL, objective_for, published_cases, run_name
 
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
+EMPOOL_SPEC = SPEC.with_name("graph-empool-v1.json")
 MOLHIV_SPEC = SPEC.with_name("molhiv-graph-v1.json")
 PEPTIDES_SPEC = SPEC.with_name("peptides-func-graph-v1.json")
 MOLECULAR_SPECS = {"molhiv": MOLHIV_SPEC, "peptides-func": PEPTIDES_SPEC}
@@ -98,6 +99,26 @@ def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
         methods = DENSE_METHODS
     return dict(revision=revision, spec=spec,
                 cases=[dict(method=m, seed=s) for s in spec["seeds"] for m in methods])
+
+
+def empool_plan(path, revision, *, local=False):
+    """Use the identity arm's exact fold/seed pairs without renumbering old arrays."""
+    if path not in (SPEC, REDDIT_SPEC, *TU_SPECS.values(), *MOLECULAR_SPECS.values()):
+        raise ValueError("select a frozen graph dataset for --empool")
+    plan = plan_for(read(path), revision)
+    spec = plan["spec"]
+    spec["empool"] = read(EMPOOL_SPEC)
+    if path == REDDIT_SPEC:
+        # Same cumulative allocation as the other REDDIT extension suites.
+        spec["budget"] = read(REDDIT_ASAP_SPEC)["budget"]
+    if local:
+        # CPU runs are separately labelled and cannot share a GPU plan.
+        spec["local_cpu"] = True
+        spec.pop("budget", None)
+    plan["cases"] = [dict(c, method="empool") for c in plan["cases"] if c["method"] == "identity"]
+    if len(plan["cases"]) != len(spec["seeds"]):
+        raise ValueError("missing paired identity case")
+    return plan
 
 
 def collect(root, plan):
@@ -236,6 +257,10 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     for name in ("plan", "status", "run", "smoke", "profile", "reconcile"):
         cmd = sub.add_parser(name)
+        cmd.add_argument("--empool", action="store_true",
+                         help="separate Empool cases on the selected graph dataset (default ZINC)")
+        cmd.add_argument("--local", action="store_true",
+                         help="CPU-only Empool experiment in a separate root, without GPU allocation limits")
         suite = cmd.add_mutually_exclusive_group()
         for option in ("dense", "asap", "spread"):
             suite.add_argument("--" + option, dest="suite", action="store_const", const=option,
@@ -270,10 +295,16 @@ def main():
         if name in ("smoke", "run", "profile"):
             cmd.add_argument("--data-root", default="data")
         if name in ("smoke", "run"):
-            cmd.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+            cmd.add_argument("--device", choices=("cpu", "cuda"))
         if name in ("run", "reconcile"):
             cmd.add_argument("--index", type=int, required=True)
     args = parser.parse_args()
+    if args.local and (not args.empool or getattr(args, "device", None) == "cuda"):
+        parser.error("--local requires --empool and uses CPU")
+    if args.empool and (args.suite or args.action == "profile" or getattr(args, "methods", None)):
+        parser.error("--empool is a separate suite. Select a dataset only.")
+    if args.action in ("run", "smoke"):
+        args.device = "cpu" if args.local else (args.device or "cuda")
     reddit_spread = args.suite == "reddit-spread"
     if args.action == "profile":
         args.device = "cpu"
@@ -284,11 +315,17 @@ def main():
                "spread": SPREAD_SPEC, "reddit-spread": REDDIT_SPREAD_SPEC}
     config = args.spec or configs[args.suite]
     if args.action not in ("smoke", "profile") and args.root is None:
-        args.root = Path("runs") / config.stem
+        stem = config.stem
+        if args.empool:
+            stem = stem.removesuffix("-v1") + "-empool-v1" + ("-cpu" if args.local else "")
+        args.root = Path("runs") / stem
     if args.action == "status":
         saved = read(args.root / "plan.json")
-        if ((args.spec in TU_SPECS.values() or args.spec in MOLECULAR_SPECS.values())
-                and saved["spec"] != read(args.spec)):
+        if args.empool:
+            if saved != empool_plan(config, saved["revision"], local=args.local):
+                parser.error("status root belongs to a different Empool plan")
+        elif ((args.spec in TU_SPECS.values() or args.spec in MOLECULAR_SPECS.values())
+              and saved["spec"] != read(args.spec)):
             parser.error("status root belongs to a different protocol")
         collect(args.root, saved)
         return
@@ -299,7 +336,9 @@ def main():
                                 "configs/benchmarks"], cwd=ROOT)
         if dirty.returncode:
             parser.error("commit benchmark changes before creating or running a plan")
-    if args.suite and args.suite.startswith("reddit-"):
+    if args.empool:
+        plan = empool_plan(config, revision, local=args.local)
+    elif args.suite and args.suite.startswith("reddit-"):
         extension = {args.suite.removeprefix("reddit-"): read(config)}
         plan = plan_for(read(REDDIT_SPEC), revision, **extension)
     else:
@@ -309,8 +348,8 @@ def main():
     molecular = spec["data"]["dataset"] in MOLECULAR_SPECS
     paired = molecular or spec["data"]["dataset"] in TU_SPECS
     if args.action in ("smoke", "profile") and args.seed is not None:
-        if not molecular or args.seed not in spec["seeds"]:
-            parser.error("--seed requires a planned MolHIV or Peptides-func seed")
+        if not (molecular or (args.empool and config == SPEC)) or args.seed not in spec["seeds"]:
+            parser.error("--seed requires a planned MolHIV, Peptides-func or graph Empool ZINC seed")
     if args.action == "reconcile" and "budget" not in spec:
         parser.error("reconcile requires a budgeted graph suite")
     if args.action == "profile" and not (reddit_spread or paired):
@@ -321,9 +360,9 @@ def main():
     if args.action == "smoke":
         if args.methods and (not paired or len(set(args.methods)) != len(args.methods)):
             parser.error("--methods requires unique methods and --proteins, --nci1, --molhiv or --peptides-func")
-        if args.pilot_epochs and (not (paired or spec["protocol"] == "reddit-graph-v1")
+        if args.pilot_epochs and (not (paired or args.empool or spec["protocol"] == "reddit-graph-v1")
                                   or not 1 <= args.pilot_epochs <= 10):
-            parser.error("--pilot-epochs requires a TU, MolHIV or Peptides-func benchmark and a value in 1..10")
+            parser.error("--pilot-epochs requires Empool, TU, MolHIV or Peptides-func and a value in 1..10")
     if args.action == "plan":
         from filelock import FileLock
 
@@ -403,6 +442,12 @@ def execute(args, plan, reddit_spread):
     data = load_case(spec, case, args.data_root)
     if args.action in ("smoke", "profile"):
         dataset = spec["data"]["dataset"]
+        if args.empool and dataset == "zinc":
+            from empool_benchmarks.graph.preflight import _seed_preflight
+
+            _seed_preflight(data, plan, case["seed"], device, Path("runs/zinc-empool-preflight"),
+                            args.pilot_epochs, None)
+            return
         if reddit_spread or args.action == "profile":
             from empool_benchmarks.graph.preflight import spread_preflight
 

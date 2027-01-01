@@ -13,7 +13,15 @@ esac
 shift
 suite=--$dataset
 name=$dataset-graph
-if [[ $dataset == reddit && ( ${1:-} == --spread || ${1:-} == --asap || ${1:-} == --dense ) ]]; then
+extension=()
+if [[ ${1:-} == --empool ]]; then
+    shift
+    extension=(--empool)
+    name=$dataset-graph-empool
+    max=9
+    git ls-files --error-unmatch configs/benchmarks/graph-empool-v1.json \
+        src/empool_benchmarks/graph/empool.py >/dev/null
+elif [[ $dataset == reddit && ( ${1:-} == --spread || ${1:-} == --asap || ${1:-} == --dense ) ]]; then
     method=${1#--}
     shift
     suite=--reddit-$method
@@ -22,7 +30,7 @@ if [[ $dataset == reddit && ( ${1:-} == --spread || ${1:-} == --asap || ${1:-} =
     if [[ $method == dense ]]; then max=19; fi
 fi
 extra=()
-if [[ $suite != --reddit ]]; then
+if [[ $suite != --reddit || ${#extension[@]} -gt 0 ]]; then
     extra=(--signal=B:USR1@180 --job-name="$name" --output="runs/slurm/$name-%A_%a.out"
            --error="runs/slurm/$name-%A_%a.err" --cpus-per-task=4 --mem=16G --gres=gpu:1)
 fi
@@ -57,7 +65,7 @@ if [[ $dataset == molhiv || $dataset == peptides-func ]]; then
     git ls-files --error-unmatch src/empool_benchmarks/graph_metrics.py \
         "scripts/slurm/submit_${dataset//-/_}_graph.sh" >/dev/null
 fi
-if [[ $dataset != reddit ]]; then
+if [[ $dataset != reddit || ${#extension[@]} -gt 0 ]]; then
     git ls-files --error-unmatch src/empool_benchmarks/graph_budget.py \
         src/empool_benchmarks/graph/{sparse,dense,asap,spread,spread_incremental,spread_sparse,spread_jobs}.py >/dev/null
     extra+=(--partition=gpu)
@@ -73,9 +81,9 @@ fi
 root=${BENCH_ROOT:-runs/$name-v1}
 mkdir -p "$root" runs/slurm
 root=$(cd "$root" && pwd -P)
-.venv/bin/python scripts/graph_benchmark.py plan "$suite" --root "$root"
+.venv/bin/python scripts/graph_benchmark.py plan "$suite" "${extension[@]}" --root "$root"
 [[ $(git rev-parse HEAD) == "$rev" ]] || { echo "HEAD changed while planning" >&2; exit 1; }
-cmd=(sbatch "$@" "${extra[@]}" --array="$cases%$parallel" scripts/slurm/reddit_graph.sbatch "$root" "$rev" "$suite")
+cmd=(sbatch "$@" "${extra[@]}" --array="$cases%$parallel" scripts/slurm/reddit_graph.sbatch "$root" "$rev" "$suite" "${extension[@]}")
 if (( dry_run )); then
     printf '%q ' "${cmd[@]}"
     printf '\n'

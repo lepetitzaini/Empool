@@ -751,6 +751,9 @@ edges. Loss weights and any score-function estimator belong to the training
 loop. Adapter validation is enabled by default. Use `validate=False` for
 timing after checking the operators to avoid additional CUDA synchronizations.
 
+See [graph Empool for Q1.1](docs/graph-empool-v1.md) for the CPU pilot,
+paired runs and Slurm arrays on all six graph datasets.
+
 ### Sparse baselines on ZINC-12k
 
 The [frozen Q1.1 protocol](docs/zinc-graph-v1.md) covers the graph suite.

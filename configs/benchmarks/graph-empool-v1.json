@@ -1,0 +1,7 @@
+{
+  "scorer": {"score_mode": "absolute_linear", "layers": 2, "gap": 4.0, "span": 30.0},
+  "estimator": "rb",
+  "feature_pooling": "sum",
+  "loop_weight": 2,
+  "eval_copies": 1
+}

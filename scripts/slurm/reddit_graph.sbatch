@@ -28,13 +28,15 @@ case "$suite" in
     --reddit|--reddit-spread|--reddit-asap|--reddit-dense|--proteins|--nci1|--molhiv|--peptides-func) ;;
     *) echo "Unknown graph suite $suite" >&2; exit 2 ;;
 esac
-if [[ $suite != --reddit ]]; then
+extension=()
+if [[ ${4:-} == --empool ]]; then extension=(--empool); fi
+if [[ $suite != --reddit || ${#extension[@]} -gt 0 ]]; then
     # Slurm delivers the advance warning only to this shell. The Python
     # supervisor stops the process group and records this attempt's time.
     child=
     notify_budget() { if [[ -n $child ]]; then kill -USR1 "$child" 2>/dev/null || true; fi; }
     trap notify_budget USR1 TERM
-    "${runner[@]}" run "$suite" --index "$SLURM_ARRAY_TASK_ID" --root "$root" --data-root "$PWD/data" --device cuda &
+    "${runner[@]}" run "$suite" "${extension[@]}" --index "$SLURM_ARRAY_TASK_ID" --root "$root" --data-root "$PWD/data" --device cuda &
     child=$!
     code=0
     wait "$child" || code=$?
@@ -43,7 +45,7 @@ if [[ $suite != --reddit ]]; then
         wait "$child" || code=$?
     fi
     child=
-    "${runner[@]}" status "$suite" --root "$root"
+    "${runner[@]}" status "$suite" "${extension[@]}" --root "$root"
     exit "$code"
 fi
 "${runner[@]}" run --reddit --index "$SLURM_ARRAY_TASK_ID" --root "$root" --data-root "$PWD/data" --device cuda

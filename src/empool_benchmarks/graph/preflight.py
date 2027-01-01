@@ -159,7 +159,7 @@ def _paired_preflight(data, plan, cases, seed, device, root, pilot_epochs, metho
             checks[label] = dict(**check, replay_seconds=perf_counter() - start,
                                  peak_allocated_bytes=peak)
             memory = "" if peak is None else f" peak={peak / 2**20:.1f} MiB"
-            loss = train["loss"]
+            loss = tr.objective_for(spec).monitor
             print(f"{method} {label} PASS train_{loss}={check['train'][loss]:.5g}{memory}", flush=True)
     if len(shared) != 1:
         raise RuntimeError("shared initial weights differ across methods or batches")

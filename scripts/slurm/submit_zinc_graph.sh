@@ -9,7 +9,14 @@ parallel=${MAX_PARALLEL:-2}
 suite=()
 default_root=runs/zinc-graph-v1
 indices=0-15
-if [[ ${1:-} == --dense ]]; then
+if [[ ${1:-} == --empool ]]; then
+    shift
+    suite=(--empool)
+    default_root=runs/zinc-graph-empool-v1
+    indices=0-3
+    git ls-files --error-unmatch configs/benchmarks/graph-empool-v1.json \
+        src/empool_benchmarks/graph/empool.py >/dev/null
+elif [[ ${1:-} == --dense ]]; then
     shift
     suite=(--dense)
     default_root=runs/zinc-graph-dense-v1
@@ -25,7 +32,7 @@ elif [[ ${1:-} == --spread ]]; then
     default_root=runs/zinc-graph-spread-v1
     indices=0-3
 fi
-if [[ ${1:-} == --dense || ${1:-} == --asap || ${1:-} == --spread ]]; then
+if [[ ${1:-} == --empool || ${1:-} == --dense || ${1:-} == --asap || ${1:-} == --spread ]]; then
     echo "Select only one benchmark suite." >&2
     exit 2
 fi
