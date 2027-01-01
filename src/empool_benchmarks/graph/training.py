@@ -62,7 +62,10 @@ def build_model(info, spec, method, seed, *, assignments=None):
         if (settings["estimator"], settings["feature_pooling"], settings["loop_weight"],
                 settings["eval_copies"]) != ("rb", "sum", 2, 1):
             raise ValueError("unsupported graph Empool configuration")
-        pools = [GraphEmpool(opts["channels"], **settings["scorer"]) for _ in range(spec["stages"])]
+        biases = settings.get("root_bias", [0.0] * spec["stages"])
+        if len(biases) != spec["stages"]:
+            raise ValueError("provide one root bias per pooling stage")
+        pools = [GraphEmpool(opts["channels"], root_bias=b, **settings["scorer"]) for b in biases]
     elif method == "spread":
         if assignments is None or len(assignments) != spec["stages"]:
             raise ValueError("SpreadEdgePool needs one assignment table per stage")
@@ -459,6 +462,12 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
         raise ValueError("training stopped without a validation checkpoint")
     model.load_state_dict(best["model"])
     _save(folder / "best.pt", dict(config=config, **best))
+    if method == "empool" and spec["empool"].get("validation_only"):
+        result = dict(method=method, seed=seed, epochs=len(history), best_epoch=best["epoch"],
+                      best_val_mae=best[val_key], val=history[best["epoch"] - 1]["val"],
+                      parameters=config["parameters"], best_sha256=state_digest(model))
+        _json(summary, result)
+        return result
     phase("evaluation")
     if method == "empool":
         # A resume may skip the last epoch entirely after an LR stop.

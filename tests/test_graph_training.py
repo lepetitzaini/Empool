@@ -1040,3 +1040,67 @@ def test_empool_local_cli(tmp_path, data, monkeypatch):
     path, = (tmp_path / "runs/zinc-empool-preflight").glob("*/pilot/empool-s0/config.json")
     assert CLI["read"](path)["runtime"]["device"] == "cpu"
     assert not path.with_name("summary.json").exists()
+
+
+def test_root_bias_sweep(data, spec, tmp_path, monkeypatch):
+    device = tr.deterministic_device("cpu")
+    original = tr.build_model(data.info, spec, "empool", 0)
+    spec["empool"].update(root_bias=[0., 0.], validation_only=True)
+    assert tr.smoke(data, spec, "empool", 0, device) == tr.smoke(
+        data, {**spec, "empool": {k: v for k, v in spec["empool"].items() if k != "root_bias"}},
+        "empool", 0, device)
+    spec["empool"]["root_bias"] = [0., 0.5]
+    model = tr.build_model(data.info, spec, "empool", 0)
+    assert tr.state_digest(original) == tr.state_digest(model)
+    assert [p.root_bias for p in model.pools] == [0., 0.5]
+    sampler = type(model.pools[1].sampler)
+    real = sampler.__call__
+    seen = set()
+
+    def check(self, cx, scores, **kwargs):
+        def inspect(k, graph):
+            a, b = scores(k, graph)
+            assert torch.allclose(a, recorded[-1][0] + self_bias[self])
+            assert torch.equal(b, recorded[-1][1])
+            seen.add((self_bias[self], kwargs["probabilities"]))
+            return a, b
+        return real(self, cx, inspect, **kwargs)
+
+    recorded = []
+    self_bias = {p.sampler: p.root_bias for p in model.pools}
+    for pool in model.pools:
+        pool.scorer.register_forward_hook(lambda mod, args, out: recorded.append(out))
+    with monkeypatch.context() as mp:
+        mp.setattr(sampler, "__call__", check)
+        tr._epoch(model, data.store, data.splits["train"], 4, device, tr._optimizer(model, spec["training"]))
+        tr._epoch(model, data.store, data.splits["val"], 4, device)
+    assert seen == {(b, mode) for b in (0., 0.5) for mode in ("rb", False)}
+    data.splits.pop("test")
+    result = tr.fit(data, spec, "empool", 0, device, tmp_path, "fixture")
+    assert "test" not in result and result["val"]["mae"] == result["best_val_mae"]
+    assert result == tr.fit(data, spec, "empool", 0, device, tmp_path, "fixture")
+
+
+def test_zinc_bias_cli(tmp_path, data, monkeypatch):
+    import sys
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import zinc_root_bias as sweep
+
+    plan = sweep.empool_plan(sweep.SPEC, "fixture", local=True)
+    plan["spec"]["training"].update(epochs=2, batch_size=4)
+    plan["spec"]["backbone"]["channels"] = 8
+    monkeypatch.setattr(sweep, "empool_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(sweep, "load_case", lambda *a: data)
+    monkeypatch.setattr(sweep.subprocess, "run", lambda *a, **kw: type("Clean", (), {"returncode": 0})())
+    monkeypatch.setattr(sweep.subprocess, "check_output", lambda *a, **kw: "fixture")
+    source = tmp_path / "source"
+    tr.fit(data, plan["spec"], "empool", 0, tr.deterministic_device("cpu"), source, "fixture")
+    for mode in ("screen", "train"):
+        monkeypatch.setattr(sys, "argv", ["sweep", mode, "--source", str(source),
+                                         "--seed", "0", "--repeats", "2"])
+        sweep.main()
+        label = "screen-2" if mode == "screen" else "train"
+        path = tmp_path / "runs/zinc-root-bias-v1-cpu" / label / "results.csv"
+        rows = list(csv.DictReader(path.read_text().splitlines()))
+        assert len(rows) == 5 and float(rows[0]["delta"]) == 0.
