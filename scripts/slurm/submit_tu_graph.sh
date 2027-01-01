@@ -6,9 +6,9 @@ unset LD_LIBRARY_PATH LD_PRELOAD EMPOOL_GRAPH_SNAPSHOT PYTHONPATH
 export PYTHONHASHSEED=0
 dataset=${1:-}
 case "$dataset" in
-    proteins|nci1|molhiv) max=79 ;;
+    proteins|nci1|molhiv|peptides-func) max=79 ;;
     reddit) max=39 ;;
-    *) echo "Usage: $0 {proteins|nci1|molhiv|reddit} [--dry-run] [sbatch options]" >&2; exit 2 ;;
+    *) echo "Usage: $0 {proteins|nci1|molhiv|peptides-func|reddit} [--dry-run] [sbatch options]" >&2; exit 2 ;;
 esac
 shift
 suite=--$dataset
@@ -53,9 +53,9 @@ if ! git diff --quiet "$rev" -- src scripts/graph_benchmark.py scripts/slurm con
     echo "Commit benchmark changes before submission. Tasks use the committed snapshot." >&2
     exit 1
 fi
-if [[ $dataset == molhiv ]]; then
+if [[ $dataset == molhiv || $dataset == peptides-func ]]; then
     git ls-files --error-unmatch src/empool_benchmarks/graph_metrics.py \
-        scripts/slurm/submit_molhiv_graph.sh >/dev/null
+        "scripts/slurm/submit_${dataset//-/_}_graph.sh" >/dev/null
 fi
 if [[ $dataset != reddit ]]; then
     git ls-files --error-unmatch src/empool_benchmarks/graph_budget.py \

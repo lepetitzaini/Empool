@@ -42,8 +42,21 @@ def validate_molhiv_inputs(data, spec):
             or info.options.get("lifting") != "graph" or not data.split_sha256
             or info.task != "binary" or info.out_channels != 1 or info.metric != "rocauc"):
         raise ValueError("expected graph-only MolHIV with an official split")
+    _validate_atom_inputs(data, spec)
+
+
+def validate_peptides_inputs(data, spec):
+    info = data.info
+    if (spec["protocol"] != "peptides-func-graph-v1" or info.name != "peptides-func" or info.dim != 1
+            or info.options.get("lifting") != "graph" or not data.split_sha256
+            or info.task != "multilabel" or info.out_channels != 10 or info.metric != "ap"):
+        raise ValueError("expected graph-only Peptides-func with an official split")
+    _validate_atom_inputs(data, spec)
+
+
+def _validate_atom_inputs(data, spec):
     x, edges = data.store.x
-    atom, bond = info.in_channels
+    atom, bond = data.info.in_channels
     if (not isinstance(atom, list) or len(atom) != 9 or x is None or x.ndim != 2
             or x.size(1) != len(atom) or x.is_floating_point() or edges is not None or bond != 0):
         raise ValueError("expected nine categorical atom fields and no bond features")
@@ -74,6 +87,16 @@ def tu_preflight(data, plan, fold, device, *, root, pilot_epochs=0, methods=None
 def molhiv_preflight(data, plan, seed, device, *, root=Path("runs/molhiv-preflight"),
                      pilot_epochs=0, methods=None):
     validate_molhiv_inputs(data, plan["spec"])
+    return _seed_preflight(data, plan, seed, device, root, pilot_epochs, methods)
+
+
+def peptides_preflight(data, plan, seed, device, *, root=Path("runs/peptides-func-preflight"),
+                       pilot_epochs=0, methods=None):
+    validate_peptides_inputs(data, plan["spec"])
+    return _seed_preflight(data, plan, seed, device, root, pilot_epochs, methods)
+
+
+def _seed_preflight(data, plan, seed, device, root, pilot_epochs, methods):
     cases = [case for case in plan["cases"] if case["seed"] == seed]
     return _paired_preflight(data, plan, cases, seed, device, root, pilot_epochs, methods)
 
@@ -162,7 +185,10 @@ def spread_preflight(data, plan, case, device, *, profile=False, root=Path("runs
         validate_tu_inputs(data, spec, case["fold"])
         prefix = f"fold-{case['fold']}-"
     else:
-        validate_molhiv_inputs(data, spec)
+        if spec["data"]["dataset"] == "peptides-func":
+            validate_peptides_inputs(data, spec)
+        else:
+            validate_molhiv_inputs(data, spec)
         prefix = f"seed-{seed}-"
     root.mkdir(parents=True, exist_ok=True)
     folder = Path(mkdtemp(prefix=prefix, dir=root))

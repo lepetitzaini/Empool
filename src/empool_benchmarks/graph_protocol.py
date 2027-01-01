@@ -24,11 +24,16 @@ class Objective:
 MAE = Objective("l1", "mae", "mae", False)
 CLASSIFICATION = Objective("ce", "accuracy", "ce", True)
 BINARY = Objective("bce", "rocauc", "bce", True)
+MULTILABEL = Objective("bce", "ap", "bce", True)
 
 
 def objective_for(spec):
     loss = spec["training"]["loss"]
-    task = {"l1": MAE, "ce": CLASSIFICATION, "bce": BINARY}.get(loss)
+    # Both molecular classification tasks use BCE, with different ranking metrics.
+    if spec.get("data", {}).get("dataset") == "peptides-func":
+        task = MULTILABEL if loss == MULTILABEL.loss else None
+    else:
+        task = {"l1": MAE, "ce": CLASSIFICATION, "bce": BINARY}.get(loss)
     if task is None or spec["selection"] != task.selection:
         raise ValueError("unsupported graph loss or checkpoint selection")
     return task

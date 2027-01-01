@@ -809,3 +809,107 @@ def test_molhiv_paired_cuda(molhiv, tmp_path):
     folder = molhiv_preflight(data, plan, 0, tr.deterministic_device("cuda"), root=tmp_path)
     report = CLI["read"](folder / "smoke.json")
     assert all(check["largest"]["peak_allocated_bytes"] > 0 for check in report["methods"].values())
+
+
+@pytest.fixture
+def peptides(data):
+    data.store.x[0] = data.store.x[0].repeat(1, 9)
+    data.store.y = ((torch.arange(10)[:, None] + torch.arange(10)) % 2).float()
+    data.info = DatasetInfo("peptides-func", 1, [[4] * 9, 0], 10, "multilabel", "bce", "ap", True,
+                            options={"lifting": "graph"})
+    spec = CLI["read"](CLI["PEPTIDES_SPEC"])
+    plan = CLI["plan_for"](spec, "fixture")
+    spec["budget"].update(workers=1, graphs_per_part=3)
+    spec["training"].update(epochs=3, batch_size=4)
+    return data, plan
+
+
+def test_peptides_loss_and_ap_across_uneven_batches(peptides):
+    from empool_benchmarks.graph import GraphOutput
+    from sklearn.metrics import average_precision_score
+
+    data, plan = peptides
+    y = data.store.y[:5]
+    logits = torch.arange(50).reshape(5, 10).float().sin()
+    task = tr._task(data, plan["spec"])
+
+    class Fixed(torch.nn.Module):
+        pools = ()
+
+        def forward(self, batch):
+            return GraphOutput(logits[batch.ids], {}, [], [(len(batch), 0)])
+
+    for n in (1, 2, 4, 5):
+        result = tr._epoch(Fixed(), data.store, torch.tensor([2, 4, 0, 3, 1]), n, "cpu", task=task)
+        assert result["bce"] == pytest.approx(torch.nn.functional.binary_cross_entropy_with_logits(logits, y).item())
+        assert result["ap"] == pytest.approx(average_precision_score(y.numpy(), logits.numpy(), average="macro"))
+        assert result["ap_per_label"] == pytest.approx(average_precision_score(y.numpy(), logits.numpy(), average=None))
+    data.store.y[0, 9] = float("nan")
+    with pytest.raises(ValueError, match="ten finite binary"):
+        tr._task(data, plan["spec"])
+
+
+def test_peptides_paired_pilot_excludes_test(peptides, tmp_path, monkeypatch):
+    from empool_benchmarks.graph.preflight import peptides_preflight, validate_peptides_inputs
+
+    data, plan = peptides
+    original = data.store.batch
+
+    def checked(ids):
+        assert set(ids.tolist()).isdisjoint(data.splits["test"].tolist())
+        return original(ids)
+
+    monkeypatch.setattr(data.store, "batch", checked)
+    folder = peptides_preflight(data, plan, 4, tr.deterministic_device("cpu"), root=tmp_path, pilot_epochs=1)
+    report = CLI["read"](folder / "smoke.json")
+    assert report["seed"] == 4 and report["fold"] is None
+    assert tuple(report["methods"]) == CLI["TU_METHODS"]
+    initial, orders = set(), set()
+    for method, checks in report["methods"].items():
+        for check in checks.values():
+            initial.add(check["initial_shared"])
+            assert len(check["val"]["ap_per_label"]) == 10
+        case = folder / "pilot" / f"{method}-s4"
+        assert not (case / "summary.json").exists()
+        orders.add(CLI["read"](case / "metrics.jsonl")["order_sha256"])
+    assert len(initial) == len(orders) == 1
+    data.info.options["lifting"] = "ring"
+    with pytest.raises(ValueError, match="graph-only"):
+        validate_peptides_inputs(data, plan["spec"])
+
+
+def test_peptides_resume_earliest_maximum_and_test_once(peptides, tmp_path, monkeypatch):
+    data, plan = peptides
+    original = tr._epoch
+    scores = iter([.42, .56, .56])
+    tests = []
+
+    def record(model, store, ids, *args, **kwargs):
+        result = original(model, store, ids, *args, **kwargs)
+        if ids is data.splits["val"]:
+            result["ap"] = next(scores)
+        if ids is data.splits["test"]:
+            tests.append(tr.state_digest(model))
+        return result
+
+    monkeypatch.setattr(tr, "_epoch", record)
+    args = (data, plan["spec"], "identity", 2, tr.deterministic_device("cpu"), tmp_path, "fixture")
+    assert tr.fit(*args, pause_after=1, verify=False) is None
+    assert not tests
+    result = tr.fit(*args, verify=False)
+    assert result["best_epoch"] == 2 and result["best_val_ap"] == .56
+    assert result["split_sha256"] == data.split_sha256
+    assert 0 <= result["test_ap"] <= 1
+    assert tr.fit(*args, verify=False) == result
+    assert tests == [result["best_sha256"]]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_peptides_paired_cuda(peptides, tmp_path):
+    from empool_benchmarks.graph.preflight import peptides_preflight
+
+    data, plan = peptides
+    folder = peptides_preflight(data, plan, 0, tr.deterministic_device("cuda"), root=tmp_path)
+    report = CLI["read"](folder / "smoke.json")
+    assert all(check["largest"]["peak_allocated_bytes"] > 0 for check in report["methods"].values())

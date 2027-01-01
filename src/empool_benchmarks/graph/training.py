@@ -17,8 +17,8 @@ from filelock import FileLock
 
 from Lefschetz.data.audit import preprocessing_sha256
 from Lefschetz.data.cache import atomic_path
-from ..graph_metrics import binary_rocauc
-from ..graph_protocol import BINARY, CLASSIFICATION, MAE, objective_for, run_name
+from ..graph_metrics import binary_rocauc, peptides_ap
+from ..graph_protocol import BINARY, CLASSIFICATION, MAE, MULTILABEL, objective_for, run_name
 from .backbone import GCNBackbone
 from .dense import make_dense_pools
 from .sparse import make_sparse_pools
@@ -113,6 +113,11 @@ def _task(data, spec):
         if (info.task != "binary" or info.out_channels != 1 or y.shape != (len(data.store), 1)
                 or not y.is_floating_point() or not ((y == 0) | (y == 1)).all()):
             raise ValueError("expected one finite binary target per graph")
+    elif task == MULTILABEL:
+        y = data.store.y
+        if (info.task != "multilabel" or info.out_channels != 10 or y.shape != (len(data.store), 10)
+                or not y.is_floating_point() or not ((y == 0) | (y == 1)).all()):
+            raise ValueError("expected ten finite binary targets per graph")
     elif info.task != "regression" or info.out_channels != 1:
         raise ValueError("expected a graph regression dataset with one target")
     return task
@@ -144,11 +149,14 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE, s
                 # Per-graph cross-entropy. Keep the batch dimension even for a singleton.
                 errors = -prediction.log_softmax(dim=1).gather(1, batch.y).squeeze(1)
                 correct += (prediction.detach().argmax(dim=1) == batch.y[:, 0]).sum()
-            elif task == BINARY:
-                if prediction.shape != (len(indices), 1) or batch.y.shape != prediction.shape:
-                    raise ValueError("expected [B,1] logits and binary targets")
-                errors = torch.nn.functional.binary_cross_entropy_with_logits(
-                    prediction, batch.y, reduction="none").squeeze(1)
+            elif task in (BINARY, MULTILABEL):
+                width = 10 if task == MULTILABEL else 1
+                if prediction.shape != (len(indices), width) or batch.y.shape != prediction.shape:
+                    raise ValueError(f"expected [B,{width}] logits and binary targets")
+                losses = torch.nn.functional.binary_cross_entropy_with_logits(
+                    prediction, batch.y, reduction="none")
+                # Average over labels first so the epoch denominator remains graph count.
+                errors = losses.mean(dim=1) if task == MULTILABEL else losses.squeeze(1)
                 # Preserve raw scores and their corresponding labels in the same order.
                 scores.append(prediction.detach())
                 targets.append(batch.y)
@@ -173,9 +181,12 @@ def _epoch(model, store, ids, batch_size, device, optimizer=None, *, task=MAE, s
     result = {task.monitor: mean_loss, "graphs": len(ids)}
     if correct is not None:
         result["accuracy"] = correct.item() / len(ids)
-    if task == BINARY:
-        result[task.metric] = binary_rocauc(torch.cat(targets).cpu().numpy(),
-                                           torch.cat(scores).cpu().numpy(), smoke_subset=smoke_subset)
+    if task in (BINARY, MULTILABEL):
+        y, logits = torch.cat(targets).cpu().numpy(), torch.cat(scores).cpu().numpy()
+        if task == MULTILABEL:
+            result.update(peptides_ap(y, logits, smoke_subset=smoke_subset))
+        else:
+            result[task.metric] = binary_rocauc(y, logits, smoke_subset=smoke_subset)
     if weights:
         means = {key: value.item() / len(ids) for key, value in auxiliary.items()}
         result["aux_losses"] = means
@@ -299,8 +310,9 @@ def fit(data, spec, method, seed, device, root: Path, revision, *, fold=None, ve
             raise ValueError("published fold, training seed or split mismatch")
     elif fold is not None:
         raise ValueError("unexpected fold for single-split protocol")
-    if spec["data"]["dataset"] == "molhiv" and (seed not in spec["seeds"] or not data.split_sha256):
-        raise ValueError("unexpected MolHIV seed or missing official split digest")
+    dataset = spec["data"]["dataset"]
+    if dataset in ("molhiv", "peptides-func") and (seed not in spec["seeds"] or not data.split_sha256):
+        raise ValueError(f"unexpected {dataset} seed or missing official split digest")
     folder = root / run_name(method, seed, fold)
     folder.mkdir(parents=True, exist_ok=True)
     with FileLock(str(folder / ".run.lock"), timeout=0):
@@ -324,7 +336,7 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
                    hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else platform.machine(),
                    deterministic=True, tf32=False, threads=torch.get_num_threads(),
                    cublas_workspace=os.getenv("CUBLAS_WORKSPACE_CONFIG") if device.type == "cuda" else None)
-    if task == BINARY:
+    if task in (BINARY, MULTILABEL):
         import sklearn
         runtime["sklearn"] = sklearn.__version__
     common = dict(spec=spec, revision=revision, runtime=runtime,
@@ -433,7 +445,7 @@ def _fit(data, spec, method, seed, device, root, folder, revision, verify, pause
     result[f"test_{metric}"] = test[metric]
     if fold is not None:
         result.update(fold=fold, split_sha256=data.split_sha256)
-    elif task == BINARY:
+    elif task in (BINARY, MULTILABEL):
         result["split_sha256"] = data.split_sha256
     phase("finalizing")
     _json(summary, result)

@@ -11,10 +11,12 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from empool_benchmarks.graph_protocol import BINARY, MAE, objective_for, published_cases, run_name
+from empool_benchmarks.graph_protocol import BINARY, MAE, MULTILABEL, objective_for, published_cases, run_name
 
 SPEC = ROOT / "configs/benchmarks/zinc-graph-v1.json"
 MOLHIV_SPEC = SPEC.with_name("molhiv-graph-v1.json")
+PEPTIDES_SPEC = SPEC.with_name("peptides-func-graph-v1.json")
+MOLECULAR_SPECS = {"molhiv": MOLHIV_SPEC, "peptides-func": PEPTIDES_SPEC}
 REDDIT_SPEC = SPEC.with_name("reddit-graph-v1.json")
 REDDIT_DENSE_SPEC = SPEC.with_name("reddit-graph-dense-v1.json")
 REDDIT_ASAP_SPEC = SPEC.with_name("reddit-graph-asap-v1.json")
@@ -24,7 +26,7 @@ ASAP_SPEC = SPEC.with_name("zinc-graph-asap-v1.json")
 SPREAD_SPEC = SPEC.with_name("zinc-graph-spread-v1.json")
 DENSE_METHODS = ("diffpool", "mincut")
 METHODS = ("identity", "topk", "sag", "edge")
-# The order is part of the Slurm array contract. Each TU fold or MolHIV seed occupies eight consecutive indices.
+# The order is part of the Slurm array contract. Each TU fold or molecular seed occupies eight consecutive indices.
 TU_METHODS = METHODS + DENSE_METHODS + ("asap", "spread")
 TU_SPECS = {name: SPEC.with_name(f"{name}-graph-v1.json") for name in ("proteins", "nci1")}
 
@@ -35,11 +37,13 @@ def read(path):
 
 def plan_for(spec, revision, dense=None, *, asap=None, spread=None):
     dataset = spec["data"]["dataset"]
-    if dataset == "molhiv" or spec["protocol"] == MOLHIV_SPEC.stem:
-        if (spec != read(MOLHIV_SPEC) or any(x is not None for x in (dense, asap, spread))
-                or spec["data"] != dict(dataset="molhiv", lifting="graph", split_protocol="official")
-                or objective_for(spec) != BINARY or spec["seeds"] != list(range(10))):
-            raise ValueError("expected the frozen MolHIV graph protocol without extensions")
+    if dataset in MOLECULAR_SPECS or spec["protocol"] in {p.stem for p in MOLECULAR_SPECS.values()}:
+        expected = MULTILABEL if dataset == "peptides-func" else BINARY
+        if (dataset not in MOLECULAR_SPECS or spec != read(MOLECULAR_SPECS[dataset])
+                or any(x is not None for x in (dense, asap, spread))
+                or spec["data"] != dict(dataset=dataset, lifting="graph", split_protocol="official")
+                or objective_for(spec) != expected or spec["seeds"] != list(range(10))):
+            raise ValueError("expected a frozen molecular classification protocol without extensions")
         cases = [dict(method=m, seed=s) for s in spec["seeds"] for m in TU_METHODS]
         return dict(revision=revision, spec=spec, cases=cases)
     if dataset in TU_SPECS or spec["protocol"] in {p.stem for p in TU_SPECS.values()}:
@@ -113,7 +117,7 @@ def collect(root, plan):
             metrics = folder / "metrics.jsonl"
             row = dict(index=i, **case, status="pending", epochs=0, best_epoch=None,
                        **{best_key: None, test_key: None}, parameters=None, error="")
-            if "fold" in case or metric == "rocauc":
+            if "fold" in case or metric in ("rocauc", "ap"):
                 row["split_sha256"] = ""
             peaks = []
             if metrics.exists():
@@ -157,13 +161,14 @@ def collect(root, plan):
                             or result.get("split_sha256") != manifest["split_sha256"]):
                         raise ValueError(f"summary disagrees with planned case: {folder}")
                     row["split_sha256"] = result["split_sha256"]
-                elif metric == "rocauc":
+                elif metric in ("rocauc", "ap"):
                     environment = read(root / "environment.json")
                     if (any(result.get(k) != v for k, v in case.items()) or not result.get("split_sha256")
                             or result["split_sha256"] != environment["split_sha256"]
                             or environment["spec"] != plan["spec"] or environment["revision"] != plan["revision"]
                             or not all(0 <= result[k] <= 1 for k in (test_key, best_key))):
-                        raise ValueError(f"summary disagrees with MolHIV plan: {folder}")
+                        name = "MolHIV" if metric == "rocauc" else "Peptides-func"
+                        raise ValueError(f"summary disagrees with {name} plan: {folder}")
                     row["split_sha256"] = result["split_sha256"]
                 row.update(status="done", **{k: result[k] for k in
                            ("epochs", "best_epoch", best_key, test_key, "parameters")})
@@ -207,6 +212,12 @@ def load_case(spec, case, root):
         if min(counts) < 1 or sum(counts) != 41127 or len(data.store) != 41127:
             raise ValueError("unexpected ogbg-molhiv cache or split sizes")
         validate_molhiv_inputs(data, spec)
+    elif name == "peptides-func":
+        from empool_benchmarks.graph.preflight import validate_peptides_inputs
+
+        if min(counts) < 1 or sum(counts) != 15535 or len(data.store) != 15535:
+            raise ValueError("unexpected Peptides-func cache or split sizes")
+        validate_peptides_inputs(data, spec)
     else:
         from Lefschetz.data.adapters.tu import SOURCES
 
@@ -237,6 +248,8 @@ def main():
                            help="exact REDDIT-BINARY SpreadEdgePool on ten published folds")
         suite.add_argument("--molhiv", dest="spec", action="store_const", const=MOLHIV_SPEC,
                            help="all eight baselines with paired seeds on the official scaffold split")
+        suite.add_argument("--peptides-func", dest="spec", action="store_const", const=PEPTIDES_SPEC,
+                           help="eight baselines with paired seeds on the official Peptides-func split")
         for dataset, path in TU_SPECS.items():
             suite.add_argument("--" + dataset, dest="spec", action="store_const", const=path,
                                help=f"all eight baselines on ten published {dataset.upper()} folds")
@@ -247,11 +260,11 @@ def main():
             cmd.add_argument("--pilot-epochs", type=int, default=0, metavar="N",
                               help="after paired smoke, train N epochs per method (1..10)")
             cmd.add_argument("--methods", nargs="+", choices=TU_METHODS,
-                             help="restrict PROTEINS, NCI1 or MolHIV smoke and pilot only")
+                             help="restrict PROTEINS, NCI1, MolHIV or Peptides-func smoke and pilot only")
         if name in ("smoke", "profile"):
             group = cmd.add_mutually_exclusive_group()
             group.add_argument("--fold", type=int, help="published fold (default 0)")
-            group.add_argument("--seed", type=int, help="MolHIV training seed (default 0)")
+            group.add_argument("--seed", type=int, help="MolHIV or Peptides-func training seed (default 0)")
         if name not in ("smoke", "profile"):
             cmd.add_argument("--root", type=Path)
         if name in ("smoke", "run", "profile"):
@@ -274,7 +287,8 @@ def main():
         args.root = Path("runs") / config.stem
     if args.action == "status":
         saved = read(args.root / "plan.json")
-        if (args.spec in TU_SPECS.values() or args.spec == MOLHIV_SPEC) and saved["spec"] != read(args.spec):
+        if ((args.spec in TU_SPECS.values() or args.spec in MOLECULAR_SPECS.values())
+                and saved["spec"] != read(args.spec)):
             parser.error("status root belongs to a different protocol")
         collect(args.root, saved)
         return
@@ -292,24 +306,24 @@ def main():
         extension = {args.suite: read(config)} if args.suite else {}
         plan = plan_for(read(args.spec or SPEC), revision, **extension)
     spec = plan["spec"]
-    molhiv = spec["data"]["dataset"] == "molhiv"
-    paired = molhiv or spec["data"]["dataset"] in TU_SPECS
+    molecular = spec["data"]["dataset"] in MOLECULAR_SPECS
+    paired = molecular or spec["data"]["dataset"] in TU_SPECS
     if args.action in ("smoke", "profile") and args.seed is not None:
-        if not molhiv or args.seed not in spec["seeds"]:
-            parser.error("--seed requires a planned MolHIV seed")
+        if not molecular or args.seed not in spec["seeds"]:
+            parser.error("--seed requires a planned MolHIV or Peptides-func seed")
     if args.action == "reconcile" and "budget" not in spec:
         parser.error("reconcile requires a budgeted graph suite")
     if args.action == "profile" and not (reddit_spread or paired):
-        parser.error("profile requires --reddit-spread, --proteins, --nci1 or --molhiv")
+        parser.error("profile requires --reddit-spread, --proteins, --nci1, --molhiv or --peptides-func")
     if args.action in ("smoke", "profile") and args.fold is not None:
         if not any(c.get("fold") == args.fold for c in plan["cases"]):
             parser.error("fold outside plan")
     if args.action == "smoke":
         if args.methods and (not paired or len(set(args.methods)) != len(args.methods)):
-            parser.error("--methods requires unique methods and --proteins, --nci1 or --molhiv")
+            parser.error("--methods requires unique methods and --proteins, --nci1, --molhiv or --peptides-func")
         if args.pilot_epochs and (not (paired or spec["protocol"] == "reddit-graph-v1")
                                   or not 1 <= args.pilot_epochs <= 10):
-            parser.error("--pilot-epochs requires a TU or MolHIV benchmark and a value in 1..10")
+            parser.error("--pilot-epochs requires a TU, MolHIV or Peptides-func benchmark and a value in 1..10")
     if args.action == "plan":
         from filelock import FileLock
 
@@ -396,11 +410,12 @@ def execute(args, plan, reddit_spread):
             spread_preflight(data, plan, case, device, profile=args.action == "profile",
                              root=Path("runs") / f"{prefix}-spread-preflight")
             return
-        if dataset == "molhiv":
-            from empool_benchmarks.graph.preflight import molhiv_preflight
+        if dataset in MOLECULAR_SPECS:
+            from empool_benchmarks.graph.preflight import molhiv_preflight, peptides_preflight
 
-            molhiv_preflight(data, plan, case["seed"], device, pilot_epochs=args.pilot_epochs,
-                             methods=args.methods)
+            preflight = peptides_preflight if dataset == "peptides-func" else molhiv_preflight
+            preflight(data, plan, case["seed"], device, pilot_epochs=args.pilot_epochs,
+                      methods=args.methods)
             return
         if spec["protocol"] == "reddit-graph-v1" or dataset in TU_SPECS:
             from empool_benchmarks.graph.preflight import tu_preflight
