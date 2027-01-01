@@ -14,10 +14,22 @@ from .PairingGraph import PairingGraph
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
 
 
-ScoreMode = Literal["coupled", "independent"]
+ScoreMode = Literal["coupled", "independent", "absolute_linear", "absolute_sigmoid"]
+ABSOLUTE_MODES = ("absolute_linear", "absolute_sigmoid")
+ROOT_RADIUS = 2.0
+LINK_RADIUS = 1.0
+PENALTY = 2.0
+MIX = PENALTY / 2 + 2 * math.log(2)  # interaction at c_u = c_v = 1/2 is log(2)
 
 
 def check_margin(min_margin: float | None, gap: float | None, merge: float, score_mode: str) -> None:
+    if score_mode not in ("coupled", "independent", *ABSOLUTE_MODES):
+        raise ValueError(f"unknown score_mode {score_mode!r}")
+    if score_mode in ABSOLUTE_MODES:
+        if merge != 0:
+            raise ValueError("absolute scores require merge=0")
+        if gap is not None and not gap >= MIX + LINK_RADIUS:
+            raise ValueError(f"absolute scores require gap >= {MIX + LINK_RADIUS} or None")
     if min_margin is None:
         return
     if score_mode != "coupled":
@@ -26,6 +38,33 @@ def check_margin(min_margin: float | None, gap: float | None, merge: float, scor
         raise ValueError("min_margin, merge and gap must be finite numbers for two-sided scoring")
     if not min_margin < merge < gap:
         raise ValueError("require min_margin < merge < gap for two-sided scoring")
+
+
+def check_span(score_mode: str, span: float | None) -> None:
+    if score_mode in ABSOLUTE_MODES and span is not None and not span >= 2 * ROOT_RADIUS:
+        raise ValueError(f"absolute scores require span >= {2 * ROOT_RADIUS} or None")
+
+
+class _SmoothUnit(nn.Module):
+    """Map each feature vector into the open unit ball, including at zero."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        v = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+        return (v * torch.rsqrt(1 + v.square().sum(dim=-1, keepdim=True))).to(x.dtype)
+
+
+def _absolute_links(a: Tensor, x: Tensor, y: Tensor, ground: Tensor, f: Tensor, mode: ScoreMode) -> Tensor:
+    # Work with s = c - 1/2 so both calibrations start exactly at zero.
+    if mode == "absolute_linear":
+        s = a / (2 * ROOT_RADIUS)
+    else:
+        s = torch.tanh(a / 2) / (2 * math.tanh(ROOT_RADIUS / 2))
+    ax, ay, u, v = a[x], a[y], s[x], s[y]
+    # softmin(a_x, a_y) - PENALTY*c_x*c_y + MIX*(c_x + c_y - 2*c_x*c_y).
+    base = math.log(2) - torch.logaddexp(-ax, -ay)
+    interior = base - (PENALTY / 2) * (u + v) - (PENALTY + 2 * MIX) * (u * v)
+    # The fixed outside root has no criticality score of its own.
+    return torch.where(ground, ax - 2 * u, interior) + f
 
 
 def _bounded_margin(r: Tensor, lower: float, upper: float) -> Tensor:
@@ -63,6 +102,7 @@ class _SymmetricForm(nn.Module):
 
 class Scorer(nn.Module):
     """At code level k, let j = k - 1 be the index of the forest in the paper.
+    The default coupled model uses
 
         a_j(x)     = w_j^T h_x
         b_j(sigma) = min(a_j(x), a_j(y)) + rho_j(sigma)
@@ -107,6 +147,10 @@ class Scorer(nn.Module):
         score_mode: "independent" uses affine root scores and symmetric bilinear endpoint
             scores. Zero link weights and a root bias of -merge give the same initial
             forest law as coupled scores. The sampler still applies its span and gap.
+            "absolute_linear" and "absolute_sigmoid" calibrate bounded root scores
+            into criticalities and add a symmetric compatibility to the interaction.
+            Call project_readouts_() after an external optimizer step. The training
+            loop handles both Adam and safeguarded natural updates automatically.
 
     With DistributedDataParallel: every parameter of a level gets a gradient whenever that
     level has nodes in the batch (o_k receives zeros when there are no ground links). If a
@@ -137,9 +181,10 @@ class Scorer(nn.Module):
         self.min_margin = min_margin
         if gap is not None and merge >= gap:
             raise ValueError(f"merge = {merge} must be below gap = {gap}")
-        if score_mode not in ("coupled", "independent"):
-            raise ValueError(f"unknown score_mode {score_mode!r}")
         self.score_mode = score_mode
+        self.absolute = score_mode in ABSOLUTE_MODES
+        self.unit = _SmoothUnit() if self.absolute else nn.Identity()
+        self.readout_bounds: dict[str, float] = {}
         self.dim = int(dim)
         self.gap = gap
         self.merge = float(merge)
@@ -164,11 +209,32 @@ class Scorer(nn.Module):
                 nn.init.constant_(root.bias, -merge)
                 self.link.append(_SymmetricForm(cn))
                 continue
-            mlp = _mlp(cl + cn + width, hidden or cn, layers, act, norm)
+            mlp = _mlp(cl + cn + width, hidden or cn, layers, act, norm, bounded=self.absolute)
             nn.init.zeros_(mlp[-1].weight)
-            nn.init.constant_(mlp[-1].bias, bias)
+            if self.absolute:
+                self.readout_bounds[f"root.{k - 1}.weight"] = ROOT_RADIUS
+                self.readout_bounds[f"link.{k - 1}.{len(mlp) - 1}.weight"] = LINK_RADIUS
+            else:
+                nn.init.constant_(mlp[-1].bias, bias)
             self.proj.append(nn.Linear(cn, width, bias=False))
             self.link.append(mlp)
+
+    @torch.no_grad()
+    def project_readouts_(self) -> None:
+        """Euclidean projection after Adam. Never mutate parameters during scoring."""
+        for name, radius in self.readout_bounds.items():
+            w = self.get_parameter(name)
+            if w.requires_grad:
+                w.div_((w.norm() / radius).clamp_min(1))
+
+    @torch.no_grad()
+    def project_step_(self, params: Mapping[str, Tensor], delta: dict[str, Tensor]) -> None:
+        """Constrain an NG trial before replay, retaining small feasible increments exactly."""
+        for name, radius in self.readout_bounds.items():
+            if name in delta:
+                w = params[name] + delta[name]
+                scale = (w.norm() / radius).clamp_min(1)
+                delta[name] = torch.where(scale > 1, w / scale - params[name], delta[name])
 
     def extra_repr(self) -> str:
         return (f"dim={self.dim}, channels={self.channels}, gap={self.gap}, merge={self.merge}, "
@@ -187,23 +253,28 @@ class Scorer(nn.Module):
         for j, h in ((nd, H), (ld, S)):
             if h.dim() != 2 or h.shape[1] != self.channels[j]:
                 raise ValueError(f"features[{j}] has shape {tuple(h.shape)}, expected width {self.channels[j]}")
+        H = self.unit(H)
         a = self.root[i](H).squeeze(1)
         x, y = graph.ends[:, 0], graph.ends[:, 1]
         ground = y < 0
         y = y.clamp(min=0)
         hy = H[y]
         if k >= 2:
-            hy = torch.where(ground.unsqueeze(1), self.ground[str(k)], hy)
+            o = self.unit(self.ground[str(k)])
+            hy = torch.where(ground.unsqueeze(1), o, hy)
         if self.score_mode == "independent":
             return a, self.link[i](H, x, hy)
-        PH = self.proj[i](H)
-        px, py, ax, ay = PH[x], PH[y], a[x], a[y]
+        PH = self.unit(self.proj[i](H))
+        px, py = PH[x], PH[y]
         if k >= 2:
-            o = self.ground[str(k)]
-            g = ground.unsqueeze(1)
-            py = torch.where(g, self.proj[i](o), py)
+            py = torch.where(ground.unsqueeze(1), self.unit(self.proj[i](o)), py)
+        z = torch.cat([self.unit(S[graph.links]), H[x] + hy, px * py], dim=1)
+        r = self.link[i](z).squeeze(1)
+        if self.absolute:
+            return a, _absolute_links(a, x, y, ground, r, self.score_mode)
+        ax, ay = a[x], a[y]
+        if k >= 2:
             ay = torch.where(ground, ax, ay)
-        r = self.link[i](torch.cat([S[graph.links], H[x] + hy, px * py], dim=1)).squeeze(1)
         if self.min_margin is not None:
             rho = _bounded_margin(r, self.min_margin, self.gap)
         else:
@@ -232,10 +303,14 @@ def _per_dim(value, dim: int) -> list[int]:
     return value
 
 
-def _mlp(width_in: int, hidden: int, layers: int, act: type[nn.Module], norm) -> nn.Sequential:
+def _mlp(width_in: int, hidden: int, layers: int, act: type[nn.Module], norm, *,
+         bounded: bool = False) -> nn.Sequential:
     widths = [width_in] + [hidden] * (layers - 1) + [1]
     modules: list[nn.Module] = []
     for i in range(layers):
+        if bounded and i == layers - 1:
+            modules.extend([_SmoothUnit(), nn.Linear(widths[i], 1, bias=False)])
+            break
         modules.append(nn.Linear(widths[i], widths[i + 1]))
         if i < layers - 1:
             if norm == "layer":

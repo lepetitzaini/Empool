@@ -202,7 +202,29 @@ def test_adam_default_matches_original_update():
 
 
 @pytest.mark.integration
-def test_natural_fit_checkpoint_resume(tmp_path):
+@pytest.mark.parametrize("mode", ["absolute_linear", "absolute_sigmoid"])
+def test_absolute_adam_projection_and_logging(mode):
+    cfg = _cfg(scorer_optimizer="adam", score_mode=mode, log_scorer_gradients=True,
+               lr=10., message_passing="flow", feature_pooling="full")
+    batch, info = _batch()
+    torch.manual_seed(378)
+    model = build_model(cfg, info)
+    optimizer = build_optimizer(cfg, model)
+    scorer = model.pools[0].scorer
+    stats = Stats()
+    loss = optimization_step(model, batch, cfg, info, stats, optimizer, validate_gradients=True)
+    assert torch.isfinite(loss)
+    row = stats.mean()
+    for role, head, bound in (("root", scorer.root[0], 2.), ("link", scorer.link[0][-1], 1.)):
+        key = f"b1_k1_{role}_grad"
+        assert row[key + "_missing"] == row[key + "_zero"] == 0
+        assert row[key + "_l2"] == pytest.approx(head.weight.grad.norm().item())
+        assert head.weight.norm().item() == pytest.approx(bound)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["coupled", "absolute_linear", "absolute_sigmoid"])
+def test_natural_fit_checkpoint_resume(tmp_path, mode):
     graphs = [simplicial_complex(edges)[0] for edges in (
         [[0, 1], [1, 2], [2, 0]],
         [[0, 1], [1, 2], [2, 3]],
@@ -215,7 +237,8 @@ def test_natural_fit_checkpoint_resume(tmp_path):
     data = Data(store, {"train": torch.tensor([0, 1]), "val": torch.tensor([2]),
                         "test": torch.tensor([3])}, info, split_sha256="toy-splits")
     cfg = _cfg(epochs=2, batch_size=2, eval_batch_size=1, check_steps=0, out=str(tmp_path),
-               name="full", scheduler="plateau", patience=0, seed=123, ng_cg_iterations=2)
+               name="full", scheduler="plateau", patience=0, seed=123, ng_cg_iterations=2,
+               score_mode=mode)
     fit(cfg, data=data, log=lambda _: None)
     fit(cfg.replace(name="resumed", epochs=1), data=data, log=lambda _: None)
     fit(cfg.replace(name="resumed"), data=data, log=lambda _: None)

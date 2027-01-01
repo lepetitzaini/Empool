@@ -278,6 +278,8 @@ def solve_natural_gradient(replay: ScoreReplay, gradients: Mapping[str, Tensor |
     then replay trial parameters and halve the scale as needed until the actual
     max|P(s(theta + delta) - s(theta))| is finite and <= score_cap. Trial
     increments use the parameter's dtype, exactly as they will in a direct add.
+    For bounded readouts the linear estimate uses the proposed direction,
+    while the nonlinear guard and the returned increment use the projected step.
     """
     params = replay.parameters()
     observed = replay.observed_scores()
@@ -326,6 +328,8 @@ def solve_natural_gradient(replay: ScoreReplay, gradients: Mapping[str, Tensor |
     for backtracks in range(options.max_backtracks + 1):
         with timed(profiler, "guard.trial"):
             delta = layout.unpack(direction * scale)
+            if isinstance(replay, ScoreReplay) and replay.scorer.readout_bounds:
+                replay.scorer.project_step_(params, delta)
             trial = {name: params[name] + update for name, update in delta.items()}
             trial_scores = replay.scores(trial)
             actual = op.project((trial_scores - op.base_scores).to(options.solver_dtype)).abs().amax()

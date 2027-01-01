@@ -59,14 +59,14 @@ from .NGProfiling import StageProfiler, timed
 from .PairingGraph import PairingRule, canonical_rule
 from .OneSample import one_sample_loss
 from .RLOO import rloo_loss
-from .Scorer import check_margin
+from .Scorer import ABSOLUTE_MODES, check_margin, check_span
 from .ScoreReplay import ScoreReplay
 
 
 def _experiment(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Settings that must agree before reusing a checkpoint."""
     operational = {"out", "name", "resume", "epochs", "time_limit", "num_workers", "check_steps", "device",
-                   "log_t1_entropy"}
+                   "log_t1_entropy", "log_scorer_gradients"}
     # Preserve checkpoint compatibility and run IDs for the original data protocol.
     for key, default in (("lifting", "auto"), ("split_protocol", "auto"), ("fold", 0),
                          ("num_folds", 10), ("eval_seed", None), ("min_class", 50), ("version", "latest"),
@@ -173,7 +173,8 @@ class Config:
     eval_every: int = 1
 
     pooling: bool = True                    # False skips reduction but keeps the stages
-    score_mode: str = "coupled"             # coupled | independent
+    score_mode: str = "coupled"             # coupled | independent | absolute_linear | absolute_sigmoid
+    log_scorer_gradients: bool = dataclasses.field(default=False, kw_only=True)
     log_t1_entropy: bool = False            # exact diagnostic for ungated, unregularised T1
     block_layout: str = "auto"              # auto | component | graph
     first_check: int = 4                   # pure cycle popping only
@@ -213,8 +214,7 @@ class Config:
         if self.eval_copies < 1:
             raise ValueError("eval_copies must be positive")
         check_margin(self.min_margin, self.gap, self.merge, self.score_mode)
-        if self.score_mode not in ("coupled", "independent"):
-            raise ValueError(f"unknown score_mode {self.score_mode!r}")
+        check_span(self.score_mode, self.span)
         if self.scorer_optimizer not in ("adam", "natural"):
             raise ValueError(f"unknown scorer_optimizer {self.scorer_optimizer!r}")
         if self.scorer_optimizer == "natural":
@@ -525,6 +525,22 @@ def _natural_updates(model: EmpoolNet, replays: Sequence[ScoreReplay | None],
     return updates
 
 
+@torch.no_grad()
+def _log_scorer_gradients(model: EmpoolNet, stats: Stats) -> None:
+    """Raw readout-weight gradients, before clipping, preconditioning or projection."""
+    for stage, pool in enumerate(model.pools, start=1):
+        for k, (root, link) in enumerate(zip(pool.scorer.root, pool.scorer.link), start=1):
+            last = link[-1] if isinstance(link, torch.nn.Sequential) else link
+            for role, head in (("root", root), ("link", last)):
+                key = f"b{stage}_k{k}_{role}_grad"
+                grad = head.weight.grad
+                stats.add(key + "_missing", float(grad is None))
+                if grad is not None:
+                    norm = grad.norm()
+                    stats.add(key + "_l2", norm)
+                    stats.add(key + "_zero", (norm == 0).float())
+
+
 def optimization_step(model: EmpoolNet, batch: Batch, cfg: Config, info: DatasetInfo, stats: Stats,
                       optimizer: torch.optim.Optimizer, *, check: TrainabilityCheck | None = None,
                       validate_gradients: bool = False, profiler: StageProfiler | None = None) -> Tensor:
@@ -561,6 +577,8 @@ def optimization_step(model: EmpoolNet, batch: Batch, cfg: Config, info: Dataset
             optimizer.zero_grad(set_to_none=True)
         with timed(profiler, "train.backward"):
             surrogate.backward()
+        if cfg.log_scorer_gradients:
+            _log_scorer_gradients(model, stats)
         if check is not None:
             check.before_step()
         if validate_gradients:
@@ -584,6 +602,9 @@ def optimization_step(model: EmpoolNet, batch: Batch, cfg: Config, info: Dataset
 
         with timed(profiler, "train.adam"):
             optimizer.step()
+            if not natural and cfg.score_mode in ABSOLUTE_MODES:
+                for pool in model.pools:
+                    pool.scorer.project_readouts_()
         if natural:
             with timed(profiler, "train.direct_add"), torch.no_grad():
                 for p, delta in updates:

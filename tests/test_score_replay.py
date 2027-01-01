@@ -39,18 +39,23 @@ def _state(sample):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("score_mode", ["coupled", "independent"])
+@pytest.mark.parametrize("score_mode", ["coupled", "independent", "absolute_linear", "absolute_sigmoid"])
 def test_replay_exact_scores_fisher_and_derivatives(device, score_mode, monkeypatch):
     cx = _complex3(device)
     gen = _generator(device, 123)
     h = [torch.randn((n, 4), device=device, dtype=torch.float64, generator=gen).requires_grad_()
          for n in cx.num_cells]
-    scorer = Scorer(3, 4, gap=4.0, merge=1.5, score_mode=score_mode,
+    merge = 0.0 if score_mode.startswith("absolute_") else 1.5
+    scorer = Scorer(3, 4, gap=4.0, merge=merge, score_mode=score_mode,
                     min_margin=-4.0 if score_mode == "coupled" else None).to(device).double()
     with torch.no_grad():
         # Avoid initial ties in the max/min conditioning and zero last layers.
         for p in scorer.parameters():
             p.add_(0.08 * torch.randn(p.shape, dtype=p.dtype, device=device, generator=gen))
+        if score_mode.startswith("absolute_"):
+            # Ensure the top MAP draw removes triangles even without a positive merge bias.
+            scorer.link[2][0].bias.add_(2.)
+            scorer.link[2][-1].weight.fill_(0.35)
     sampler = MatchingSampler(gap=1.8, span=0.25, block_layout="component",
                               preserve_margin=score_mode == "coupled", fallback=None)
     raw = {}

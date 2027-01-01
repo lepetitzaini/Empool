@@ -1,0 +1,27 @@
+# ZINC-12k scorer pilot. Override score_mode=absolute_sigmoid for the second arm.
+dataset: zinc
+channels: 60
+encoder_layers: 2
+pools: 2
+block_layers: 1
+message_passing: flow
+feature_pooling: full
+relevance_dim: 16
+score_mode: absolute_linear
+scorer_layers: 2
+span: 30.0
+gap: 4.0
+merge: 0.0
+estimator: rb
+copies: 1
+eval_mode: sample
+eval_copies: 8
+batch_size: 128
+eval_batch_size: 128
+lr: 0.001
+scheduler: plateau
+patience: 20
+factor: 0.5
+min_lr: 1.0e-5
+epochs: 100
+log_scorer_gradients: true

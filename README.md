@@ -98,6 +98,49 @@ uv run --no-sync python scripts/gpu_check.py configs/zinc.yaml \
 Use the same settings with `scripts/train.py` and omit `steps` for training.
 Add `device=cpu` for a CPU check.
 
+### Absolute criticality scorer
+
+The ZINC pilot uses two FlowMP blocks, full feature pooling, one RB training
+draw and eight evaluation draws. With ZINC-12k prepared, run each arm from
+the repository root. The three commands produce distinct run IDs.
+
+```sh
+uv run --no-sync python scripts/train.py configs/zinc-absolute.yaml
+uv run --no-sync python scripts/train.py configs/zinc-absolute.yaml score_mode=absolute_sigmoid
+uv run --no-sync python scripts/train.py configs/zinc-absolute.yaml score_mode=coupled min_margin=-4.0
+```
+
+The first two runs use the same architecture and differ only in the map
+from root score `a` to criticality `c`. The third is the two-sided control.
+Both new modes use `N(h) = h / sqrt(1 + ||h||²)` on each feature vector.
+With `x = N(h)` and `p = N(Px)`, the scores are
+
+```text
+a_u = w_aᵀ x_u
+c_u = (a_u + 2) / 4                                     (absolute_linear)
+    = (sigmoid(a_u) - sigmoid(-2)) / (sigmoid(2) - sigmoid(-2))  (absolute_sigmoid)
+z   = concat(N(h_link), x_u + x_v, p_u * p_v)
+f   = w_fᵀ N(MLP(z))
+r   = -2 c_u c_v + (1 + 2 log 2) [c_u (1 - c_v) + c_v (1 - c_u)]
+b   = -logaddexp(-a_u, -a_v) + r + f
+```
+
+For a ground link the learned outside vector enters `z` and
+`b = a_u + 1 - 2 c_u + f`. Both final weights start at zero, giving
+`a = b = 0`. Training projects them onto Euclidean balls of radii 2 and 1,
+respectively, after Adam or before each natural-gradient trial is scored.
+Custom Adam loops should call `pool.scorer.project_readouts_()` after each
+step. Use `merge=0` and omit `min_margin`. The default `span=30` and
+`gap=4` leave these scores unchanged apart from the common shift.
+
+The pilot enables `log_scorer_gradients=true`. In `metrics.jsonl`,
+`train_b2_k1_link_grad_l2` is the epoch mean of the second block's primal
+link readout gradient norm before clipping or preconditioning. The suffix
+`_zero` gives the fraction of present gradients with zero norm and
+`_missing` gives the fraction of batches without a gradient. Each root
+and link readout has its own entries. The compatibility term enters with
+unit slope, but rare forest choices can still yield small task gradients.
+
 ## Dataset protocols
 
 Training, preparation and the GPU check resolve the same `DatasetSpec`.

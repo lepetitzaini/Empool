@@ -29,7 +29,7 @@ from .MuLefschetzComplex import MuLefschetzComplex
 from .OneSample import OneSampleMode
 from .PairingGraph import PairingRule
 from .Reduction import reduce
-from .Scorer import ScoreMode, Scorer
+from .Scorer import ScoreMode, Scorer, check_span
 from .ScoreReplay import ScoreReplay
 
 Features = Union[Sequence[Tensor], Mapping[int, Tensor]]
@@ -76,6 +76,7 @@ class EmpoolLayer(nn.Module):
         **sampler_options,
     ) -> None:
         super().__init__()
+        check_span(score_mode, span)
         self.scorer = Scorer(dim, channels, layers=scorer_layers, gap=gap, merge=merge,
                              score_mode=score_mode, min_margin=min_margin)
         self.pool = FeaturePooling(dim, channels, layers=pool_layers, gate=gate,
